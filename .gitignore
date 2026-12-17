@@ -21,3 +21,10 @@ backend/env.local.json
 volume/
 .DS_Store
 Thumbs.db
+
+prompt.md
+tasks.md 
+env.local.example
+seed.py
+test_api.py
+seed.py
