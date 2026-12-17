@@ -1,0 +1,212 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Blanket Run - Winter relief coordination API (HTTP API + Lambda + DynamoDB)
+
+Parameters:
+  DynamoDbEndpoint:
+    Type: String
+    Default: ""
+    Description: Leave empty in AWS; set to LocalStack URL (e.g. http://host.docker.internal:4566) for local SAM dev.
+  CorsAllowOrigin:
+    Type: String
+    Default: "*"
+    Description: Allowed CORS origin for the frontend app.
+
+Globals:
+  Function:
+    Runtime: python3.11
+    CodeUri: src/
+    Timeout: 10
+    MemorySize: 256
+    Environment:
+      Variables:
+        BUNDLES_TABLE: !Ref BundlesTable
+        REQUESTS_TABLE: !Ref RequestsTable
+        DYNAMODB_ENDPOINT: !Ref DynamoDbEndpoint
+        CORS_ALLOW_ORIGIN: !Ref CorsAllowOrigin
+
+Resources:
+  BundlesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+
+  RequestsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+
+  BlanketRunApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins:
+          - !Ref CorsAllowOrigin
+        AllowMethods:
+          - GET
+          - POST
+          - PATCH
+          - PUT
+          - OPTIONS
+        AllowHeaders:
+          - Content-Type
+
+  ListBundlesFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: bundles.list_bundles
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref BundlesTable
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunApi
+            Path: /bundles
+            Method: GET
+
+  AddBundleFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: bundles.add_bundle
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref BundlesTable
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunApi
+            Path: /bundles
+            Method: POST
+
+  UpdateBundleFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: bundles.update_bundle
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref BundlesTable
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunApi
+            Path: /bundles/{id}
+            Method: PATCH
+
+  ListPickupsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: bundles.list_pickups
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref BundlesTable
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunApi
+            Path: /pickups
+            Method: GET
+
+  ListRequestsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: requests_handler.list_requests
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref RequestsTable
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunApi
+            Path: /requests
+            Method: GET
+
+  AddRequestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: requests_handler.add_request
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref RequestsTable
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunApi
+            Path: /requests
+            Method: POST
+
+  UpdateRequestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: requests_handler.update_request
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref RequestsTable
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunApi
+            Path: /requests/{id}
+            Method: PATCH
+
+  ClaimBundleFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: claims.claim_bundle
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref BundlesTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref RequestsTable
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunApi
+            Path: /bundles/{id}/claim
+            Method: POST
+
+  DeliverBundleFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: claims.deliver_bundle
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref BundlesTable
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunApi
+            Path: /bundles/{id}/deliver
+            Method: POST
+
+Outputs:
+  ApiUrl:
+    Description: Base URL for the Blanket Run HTTP API
+    Value: !Sub "https://${BlanketRunApi}.execute-api.${AWS::Region}.amazonaws.com"
+  BundlesTableName:
+    Description: DynamoDB table name for bundles
+    Value: !Ref BundlesTable
+  RequestsTableName:
+    Description: DynamoDB table name for shelter requests
+    Value: !Ref RequestsTable

@@ -1,0 +1,165 @@
+"""Shared DynamoDB, HTTP response, and validation helpers for Blanket Run."""
+
+from datetime import datetime, timezone
+from decimal import Decimal
+import json
+import os
+import re
+import boto3
+from botocore.exceptions import ClientError
+
+VALID_ITEM_TYPES = ("blanket", "jacket")
+
+_dynamo_resource = None
+_dynamo_client = None
+
+
+def get_region() -> str:
+    """Return the configured AWS region."""
+    return os.environ.get("AWS_REGION", "ap-south-1")
+
+
+def get_endpoint_url() -> str:
+    """Return optional custom DynamoDB endpoint (used for LocalStack)."""
+    return os.environ.get("DYNAMODB_ENDPOINT", "").strip()
+
+
+def _client_kwargs() -> dict:
+    kwargs = {"region_name": get_region()}
+    endpoint = get_endpoint_url()
+    if endpoint:
+        kwargs["endpoint_url"] = endpoint
+        kwargs["aws_access_key_id"] = os.environ.get("AWS_ACCESS_KEY_ID", "test")
+        kwargs["aws_secret_access_key"] = os.environ.get("AWS_SECRET_ACCESS_KEY", "test")
+    return kwargs
+
+
+def get_dynamodb_resource():
+    """Return a cached boto3 DynamoDB resource."""
+    global _dynamo_resource
+    if _dynamo_resource is None:
+        _dynamo_resource = boto3.resource("dynamodb", **_client_kwargs())
+    return _dynamo_resource
+
+
+def get_dynamodb_client():
+    """Return a cached boto3 low-level DynamoDB client (for transactions)."""
+    global _dynamo_client
+    if _dynamo_client is None:
+        _dynamo_client = boto3.client("dynamodb", **_client_kwargs())
+    return _dynamo_client
+
+
+def get_bundles_table():
+    """Return the DynamoDB Table object for Bundles."""
+    return get_dynamodb_resource().Table(os.environ["BUNDLES_TABLE"])
+
+
+def get_requests_table():
+    """Return the DynamoDB Table object for Requests."""
+    return get_dynamodb_resource().Table(os.environ["REQUESTS_TABLE"])
+
+
+def now_iso() -> str:
+    """Return current UTC timestamp in ISO-8601 format."""
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _json_default(obj):
+    if isinstance(obj, Decimal):
+        return int(obj) if obj % 1 == 0 else float(obj)
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+
+def json_response(status_code: int, payload: dict | list) -> dict:
+    """Build an API Gateway HTTP API JSON response with CORS headers."""
+    origin = os.environ.get("CORS_ALLOW_ORIGIN", "*")
+    return {
+        "statusCode": status_code,
+        "headers": {
+            "Content-Type": "application/json",
+            "Access-Control-Allow-Origin": origin,
+            "Access-Control-Allow-Methods": "GET,POST,PATCH,PUT,OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type",
+        },
+        "body": json.dumps(payload, default=_json_default),
+    }
+
+
+def error_response(status_code: int, message: str, extra: dict | None = None) -> dict:
+    """Return a consistent JSON error payload."""
+    body = {"error": message}
+    if extra:
+        body.update(extra)
+    return json_response(status_code, body)
+
+
+def parse_json_body(event: dict) -> tuple[dict | None, dict | None]:
+    """Parse API Gateway JSON body. Returns (data, error_response)."""
+    raw = event.get("body")
+    if not raw:
+        return None, error_response(400, "Request body is required.")
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return None, error_response(400, "Request body must be valid JSON.")
+    if not isinstance(data, dict):
+        return None, error_response(400, "Request body must be a JSON object.")
+    return data, None
+
+
+def get_path_param(event: dict, name: str) -> str | None:
+    """Extract a path parameter safely from an HTTP API event."""
+    params = event.get("pathParameters") or {}
+    val = params.get(name)
+    return val.strip() if isinstance(val, str) and val.strip() else None
+
+
+def require_non_empty_str(data: dict, field: str, label: str) -> tuple[str | None, dict | None]:
+    """Validate that `field` is a non-empty string."""
+    val = data.get(field)
+    if not isinstance(val, str) or not val.strip():
+        return None, error_response(400, f"{label} is required.")
+    return val.strip(), None
+
+
+def validate_item_type(data: dict) -> tuple[str | None, dict | None]:
+    """Validate `itemType` is either 'blanket' or 'jacket'."""
+    val = data.get("itemType")
+    if not isinstance(val, str) or val.strip().lower() not in VALID_ITEM_TYPES:
+        return None, error_response(400, "Item type must be 'blanket' or 'jacket'.")
+    return val.strip().lower(), None
+
+
+def parse_whole_int(value, label: str, minimum: int = 1) -> tuple[int | None, dict | None]:
+    """Validate that `value` is a whole integer >= minimum (rejects floats, bools, strings)."""
+    if isinstance(value, bool):
+        return None, error_response(400, f"{label} must be a whole number of at least {minimum}.")
+
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str) and re.fullmatch(r"[+-]?\d+", value.strip()):
+        parsed = int(value.strip())
+    else:
+        return None, error_response(400, f"{label} must be a whole number of at least {minimum}.")
+
+    if parsed < minimum:
+        return None, error_response(400, f"{label} must be a whole number of at least {minimum}.")
+    return parsed, None
+
+
+def scan_all(table) -> list[dict]:
+    """Scan all items from a DynamoDB table handling pagination."""
+    items = []
+    response = table.scan()
+    items.extend(response.get("Items", []))
+    while "LastEvaluatedKey" in response:
+        response = table.scan(ExclusiveStartKey=response["LastEvaluatedKey"])
+        items.extend(response.get("Items", []))
+    items.sort(key=lambda x: x.get("lastUpdated", ""), reverse=True)
+    return items
+
+
+def is_conditional_check_failed(exc: ClientError) -> bool:
+    """Check if a boto3 ClientError is a DynamoDB ConditionalCheckFailedException."""
+    return exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException"
