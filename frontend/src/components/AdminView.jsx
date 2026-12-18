@@ -2,6 +2,13 @@ import { useCallback, useEffect, useState } from "react";
 import { assignBundle, fetchAdminUsers, updateUserStatus } from "../api";
 import { useAuth } from "../auth/AuthContext";
 
+function getUserBadge(status) {
+  if (status === "approved") return { cls: "badge-approved", text: "Approved" };
+  if (status === "pending") return { cls: "badge-pending", text: "Pending" };
+  if (status === "rejected") return { cls: "badge-rejected", text: "Rejected" };
+  return { cls: "badge-closed", text: status || "Unknown" };
+}
+
 export default function AdminView({ bundles, requests, requestsById, onRefreshBoard, onBanner }) {
   const { user: currentUser } = useAuth();
   const [users, setUsers] = useState([]);
@@ -9,6 +16,8 @@ export default function AdminView({ bundles, requests, requestsById, onRefreshBo
   const [busyUserId, setBusyUserId] = useState("");
   const [assignTarget, setAssignTarget] = useState({});
   const [assigningId, setAssigningId] = useState("");
+  const [adminTab, setAdminTab] = useState("approvals");
+  const [volunteersOpen, setVolunteersOpen] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
 
   const loadUsers = useCallback(async () => {
@@ -65,128 +74,319 @@ export default function AdminView({ bundles, requests, requestsById, onRefreshBo
     }
   }
 
-  const pendingShelters = users.filter((u) => u.role === "shelter" && u.status === "pending");
+  const volunteerUsers = users.filter((u) => u.role === "volunteer");
+  const pendingAccounts = users.filter((u) => u.status === "pending");
+  const reviewedAccounts = users.filter((u) => u.status !== "pending");
   const availableBundles = bundles.filter((b) => b.status === "available");
   const claimedBundles = bundles.filter((b) => b.status === "claimed");
   const deliveredBundles = bundles.filter((b) => b.status === "delivered");
 
+  const deliveredUnits = deliveredBundles.reduce((s, b) => s + Number(b.quantity || 0), 0);
+  const totalUnits = bundles.reduce((s, b) => s + Number(b.quantity || 0), 0);
+  const requiredUnits = requests
+    .filter((r) => r.status === "open")
+    .reduce((s, r) => s + Number(r.quantityNeeded || 0), 0);
+
   return (
-    <div className="stack-sections">
+    <div className="stack-col">
+      <div className="row-between">
+        <div>
+          <h1 className="t-headline-lg">Admin</h1>
+          <p className="t-body-md text-muted">
+            Track volunteers, shelter approvals, bundle allocation, and deliveries.
+          </p>
+        </div>
+        <button
+          type="button"
+          className="btn btn-icon"
+          onClick={() => {
+            loadUsers();
+            onRefreshBoard();
+          }}
+          disabled={loadingUsers}
+          aria-label="Refresh admin overview"
+        >
+          <span className="material-symbols-outlined" aria-hidden="true">
+            refresh
+          </span>
+        </button>
+      </div>
+
       {errorMsg && (
-        <div className="alert alert-error" role="alert">
-          {errorMsg}
+        <div className="banner-inline error" role="alert">
+          <span>{errorMsg}</span>
         </div>
       )}
 
-      <section className="panel">
-        <div className="panel-header">
-          <div>
-            <h2>Shelter Account Approvals ({pendingShelters.length} pending)</h2>
-            <p className="muted">Approve verified shelters before they can post needs.</p>
-          </div>
+      {/* 4 Summary Stat Cards (matching Stitch Admin screen) */}
+      <section aria-label="Program summary" className="stack-sm">
+        <div className="grid-2" style={{ gap: "12px" }}>
           <button
             type="button"
-            className="btn btn-secondary"
-            onClick={loadUsers}
-            disabled={loadingUsers}
+            className="card"
+            aria-expanded={volunteersOpen}
+            onClick={() => setVolunteersOpen((prev) => !prev)}
+            style={{ textAlign: "left", cursor: "pointer", gap: "4px" }}
           >
-            {loadingUsers ? "Loading..." : "Refresh Users"}
+            <div className="row-between" style={{ width: "100%" }}>
+              <span className="material-symbols-outlined text-primary" aria-hidden="true">
+                group
+              </span>
+              <span className="material-symbols-outlined text-muted" aria-hidden="true">
+                {volunteersOpen ? "expand_less" : "expand_more"}
+              </span>
+            </div>
+            <span className="t-stat-lg">{volunteerUsers.length}</span>
+            <span className="t-body-md text-muted">Volunteers</span>
           </button>
+
+          <div className="card" style={{ gap: "4px" }}>
+            <span className="material-symbols-outlined text-accent" aria-hidden="true">
+              local_shipping
+            </span>
+            <span className="t-stat-lg">{deliveredUnits}</span>
+            <span className="t-body-md text-muted">Delivered</span>
+          </div>
+
+          <div className="card" style={{ gap: "4px" }}>
+            <span className="material-symbols-outlined text-primary" aria-hidden="true">
+              volunteer_activism
+            </span>
+            <span className="t-stat-lg">{totalUnits}</span>
+            <span className="t-body-md text-muted">Donated units</span>
+          </div>
+
+          <div className="card" style={{ gap: "4px" }}>
+            <span className="material-symbols-outlined text-danger" aria-hidden="true">
+              inventory_2
+            </span>
+            <span className="t-stat-lg">{requiredUnits}</span>
+            <span className="t-body-md text-muted">Still required</span>
+          </div>
         </div>
 
-        {loadingUsers ? (
-          <p className="empty-state">Loading user accounts...</p>
-        ) : users.length === 0 ? (
-          <p className="empty-state">No user accounts found.</p>
-        ) : (
-          <div className="card-list">
-            {users.map((u) => {
-              const isSelf = u.userId === currentUser?.userId;
-              return (
-                <article key={u.userId} className="item-card">
-                  <div className="card-top">
-                    <div>
-                      <h3>
-                        {u.organizationName ? `${u.organizationName} — ${u.name}` : u.name}
-                      </h3>
-                      <p className="muted">
-                        {u.email} · Role: <strong>{u.role}</strong>
-                      </p>
-                    </div>
-                    <span className={`badge badge-${u.status}`}>{u.status}</span>
-                  </div>
-
-                  {!isSelf && u.role !== "admin" && (
-                    <div className="card-bottom">
-                      <span className="timestamp">ID: {u.userId.slice(0, 12)}</span>
-                      <div className="filter-row">
-                        {u.status !== "approved" && (
-                          <button
-                            type="button"
-                            className="btn btn-success"
-                            onClick={() => handleStatusChange(u.userId, "approved")}
-                            disabled={busyUserId === u.userId}
-                          >
-                            Approve
-                          </button>
-                        )}
-                        {u.status !== "rejected" && (
-                          <button
-                            type="button"
-                            className="btn btn-secondary"
-                            onClick={() => handleStatusChange(u.userId, "rejected")}
-                            disabled={busyUserId === u.userId}
-                          >
-                            Reject
-                          </button>
-                        )}
+        {volunteersOpen && (
+          <div className="card">
+            <div className="row-between" style={{ borderBottom: "1px solid var(--line)", paddingBottom: "8px" }}>
+              <h2 className="t-headline-md">Active volunteers ({volunteerUsers.length})</h2>
+              <button
+                type="button"
+                className="btn btn-icon"
+                onClick={() => setVolunteersOpen(false)}
+                aria-label="Close volunteers list"
+              >
+                <span className="material-symbols-outlined" aria-hidden="true">
+                  close
+                </span>
+              </button>
+            </div>
+            {volunteerUsers.length === 0 ? (
+              <p className="t-body-md text-muted">No volunteers registered yet.</p>
+            ) : (
+              <div className="divider-list">
+                {volunteerUsers.map((v) => {
+                  const vPickups = bundles.filter((b) => b.volunteerId === v.userId);
+                  const vUnits = vPickups.reduce((s, b) => s + Number(b.quantity || 0), 0);
+                  return (
+                    <div key={v.userId} className="divider-item row-between">
+                      <div>
+                        <div className="t-label-md">{v.name}</div>
+                        <div className="t-body-md text-muted">
+                          {v.email} · {vPickups.length} pickups
+                        </div>
                       </div>
+                      <span className="badge badge-delivered tabular-nums">{vUnits} items</span>
                     </div>
-                  )}
-                </article>
-              );
-            })}
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
       </section>
 
-      <div className="board-grid">
-        <section className="panel">
-          <div className="panel-header">
-            <div>
-              <h2>Allocate Available Bundles</h2>
-              <p className="muted">Atomically assign an available bundle to an open shelter need.</p>
-            </div>
-          </div>
+      {/* Admin Section Tabs */}
+      <div className="stack-col">
+        <div role="tablist" aria-label="Admin sections" className="tabs-bar">
+          <button
+            role="tab"
+            type="button"
+            aria-selected={adminTab === "approvals"}
+            className={`tab-item ${adminTab === "approvals" ? "active" : ""}`}
+            onClick={() => setAdminTab("approvals")}
+          >
+            Approvals ({pendingAccounts.length})
+          </button>
+          <button
+            role="tab"
+            type="button"
+            aria-selected={adminTab === "allocate"}
+            className={`tab-item ${adminTab === "allocate" ? "active" : ""}`}
+            onClick={() => setAdminTab("allocate")}
+          >
+            Allocate ({availableBundles.length})
+          </button>
+          <button
+            role="tab"
+            type="button"
+            aria-selected={adminTab === "overview"}
+            className={`tab-item ${adminTab === "overview" ? "active" : ""}`}
+            onClick={() => setAdminTab("overview")}
+          >
+            Activity ({claimedBundles.length + deliveredBundles.length})
+          </button>
+        </div>
 
-          {availableBundles.length === 0 ? (
-            <p className="empty-state">No available bundles to assign.</p>
-          ) : (
-            <div className="card-list">
-              {availableBundles.map((b) => {
+        {/* Approvals Panel */}
+        {adminTab === "approvals" && (
+          <section className="stack-col" aria-label="Account approvals">
+            {loadingUsers ? (
+              <div className="card empty-card">
+                <p className="t-body-md text-muted">Loading user accounts...</p>
+              </div>
+            ) : users.length === 0 ? (
+              <div className="card empty-card">
+                <p className="t-body-md text-muted">No user accounts found.</p>
+              </div>
+            ) : (
+              <>
+                {pendingAccounts.map((u) => (
+                  <article key={u.userId} className="card">
+                    <div className="card-head">
+                      <div>
+                        <h2 className="t-headline-md">{u.organizationName || u.name}</h2>
+                        <span className="t-body-md text-muted">
+                          Requested role: {u.role}
+                        </span>
+                      </div>
+                      <span role="status" className="badge badge-pending">
+                        Pending approval
+                      </span>
+                    </div>
+
+                    <div className="sub-box">
+                      <div className="row-gap-sm">
+                        <span className="material-symbols-outlined icon-sm text-muted" aria-hidden="true">
+                          person
+                        </span>
+                        <span className="t-body-md">{u.name}</span>
+                      </div>
+                      <div className="row-gap-sm">
+                        <span className="material-symbols-outlined icon-sm text-muted" aria-hidden="true">
+                          mail
+                        </span>
+                        <span className="t-body-md">{u.email}</span>
+                      </div>
+                    </div>
+
+                    <div className="grid-2">
+                      <button
+                        type="button"
+                        className="btn btn-destructive btn-full"
+                        onClick={() => handleStatusChange(u.userId, "rejected")}
+                        disabled={busyUserId === u.userId}
+                      >
+                        Reject
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-full"
+                        onClick={() => handleStatusChange(u.userId, "approved")}
+                        disabled={busyUserId === u.userId}
+                      >
+                        Approve
+                      </button>
+                    </div>
+                  </article>
+                ))}
+
+                {reviewedAccounts.map((u) => {
+                  const isSelf = u.userId === currentUser?.userId;
+                  const badge = getUserBadge(u.status);
+                  return (
+                    <article key={u.userId} className="card">
+                      <div className="card-head">
+                        <div>
+                          <h3 className="t-headline-md">
+                            {u.organizationName ? `${u.organizationName} — ${u.name}` : u.name}
+                          </h3>
+                          <p className="t-body-md text-muted">
+                            {u.email} · {u.role}
+                          </p>
+                        </div>
+                        <span role="status" className={`badge ${badge.cls}`}>
+                          {badge.text}
+                        </span>
+                      </div>
+
+                      {!isSelf && u.role !== "admin" && (
+                        <div className="card-foot">
+                          <span className="t-body-md text-muted">ID: {u.userId.slice(0, 12)}</span>
+                          <div className="row-gap-sm">
+                            {u.status !== "approved" && (
+                              <button
+                                type="button"
+                                className="btn btn-primary btn-sm"
+                                onClick={() => handleStatusChange(u.userId, "approved")}
+                                disabled={busyUserId === u.userId}
+                              >
+                                Approve
+                              </button>
+                            )}
+                            {u.status !== "rejected" && (
+                              <button
+                                type="button"
+                                className="btn btn-destructive btn-sm"
+                                onClick={() => handleStatusChange(u.userId, "rejected")}
+                                disabled={busyUserId === u.userId}
+                              >
+                                Reject
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
+              </>
+            )}
+          </section>
+        )}
+
+        {/* Allocate Panel */}
+        {adminTab === "allocate" && (
+          <section className="stack-col" aria-label="Allocate available bundles">
+            {availableBundles.length === 0 ? (
+              <div className="card empty-card">
+                <p className="t-body-md text-muted">No available bundles to assign.</p>
+              </div>
+            ) : (
+              availableBundles.map((b) => {
                 const matchingOpen = requests.filter(
                   (r) => r.status === "open" && r.itemType === b.itemType && r.quantityNeeded > 0
                 );
                 const selectedReqId = assignTarget[b.id] || matchingOpen[0]?.id || "";
 
                 return (
-                  <article key={b.id} className="item-card">
-                    <div className="card-top">
+                  <article key={b.id} className="card">
+                    <div className="card-head">
                       <div>
-                        <h3>{b.collectionPoint}</h3>
-                        <p className="item-meta">
+                        <h2 className="t-headline-md">{b.collectionPoint}</h2>
+                        <p className="t-body-md text-muted tabular-nums">
                           <strong>{b.quantity}</strong> {b.itemType}
                           {b.quantity === 1 ? "" : "s"}
                         </p>
                       </div>
-                      <span className="badge badge-available">available</span>
+                      <span className="badge badge-available">Available</span>
                     </div>
 
                     {matchingOpen.length === 0 ? (
-                      <p className="muted">No open {b.itemType} requests.</p>
+                      <p className="t-body-md text-muted">No open {b.itemType} requests.</p>
                     ) : (
-                      <div className="inline-update">
+                      <div className="row-gap-sm" style={{ flexWrap: "nowrap" }}>
                         <select
+                          className="select-control"
                           value={selectedReqId}
                           onChange={(e) =>
                             setAssignTarget((prev) => ({ ...prev, [b.id]: e.target.value }))
@@ -201,59 +401,58 @@ export default function AdminView({ bundles, requests, requestsById, onRefreshBo
                         </select>
                         <button
                           type="button"
-                          className="btn btn-primary"
+                          className="btn btn-primary btn-sm"
                           onClick={() => handleAssign(b)}
                           disabled={assigningId === b.id}
                         >
-                          {assigningId === b.id ? "Assigning..." : "Assign"}
+                          {assigningId === b.id ? "Assigning..." : "Allocate"}
                         </button>
                       </div>
                     )}
                   </article>
                 );
-              })}
-            </div>
-          )}
-        </section>
+              })
+            )}
+          </section>
+        )}
 
-        <section className="panel">
-          <div className="panel-header">
-            <div>
-              <h2>Claims & Deliveries Overview</h2>
-              <p className="muted">
-                {claimedBundles.length} claimed · {deliveredBundles.length} delivered
-              </p>
-            </div>
-          </div>
-
-          {claimedBundles.length + deliveredBundles.length === 0 ? (
-            <p className="empty-state">No claimed or delivered bundles yet.</p>
-          ) : (
-            <div className="card-list">
-              {[...claimedBundles, ...deliveredBundles].map((b) => {
+        {/* Activity Overview Panel */}
+        {adminTab === "overview" && (
+          <section className="stack-col" aria-label="Claims and deliveries overview">
+            {claimedBundles.length + deliveredBundles.length === 0 ? (
+              <div className="card empty-card">
+                <p className="t-body-md text-muted">No claimed or delivered bundles yet.</p>
+              </div>
+            ) : (
+              [...claimedBundles, ...deliveredBundles].map((b) => {
                 const req = b.assignedRequestId ? requestsById[b.assignedRequestId] : null;
+                const badge = b.deliveryConfirmedAt
+                  ? { cls: "badge-received", text: "Received" }
+                  : b.status === "delivered"
+                  ? { cls: "badge-delivered", text: "Delivered" }
+                  : { cls: "badge-claimed", text: "Claimed" };
+
                 return (
-                  <article key={b.id} className="item-card">
-                    <div className="card-top">
+                  <article key={b.id} className="card">
+                    <div className="card-head">
                       <div>
-                        <h3>{b.collectionPoint}</h3>
-                        <p className="item-meta">
+                        <h2 className="t-headline-md">{b.collectionPoint}</h2>
+                        <p className="t-body-md text-muted tabular-nums">
                           <strong>{b.quantity}</strong> {b.itemType}
                           {b.quantity === 1 ? "" : "s"} →{" "}
                           <strong>{req ? req.shelterName : "Shelter"}</strong>
                         </p>
                       </div>
-                      <span className={`badge badge-${b.status}`}>{b.status}</span>
+                      <span role="status" className={`badge ${badge.cls}`}>
+                        {badge.text}
+                      </span>
                     </div>
-                    <p className="timestamp">
-                      {b.deliveryConfirmedAt ? "Receipt confirmed by shelter" : "Awaiting receipt"}
-                    </p>
                   </article>
                 );
-              })}
-            </div>
-          )}
-        </section>
+              })
+            )}
+          </section>
+        )}
       </div>
     </div>
   );

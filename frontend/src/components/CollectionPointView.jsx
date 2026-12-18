@@ -50,97 +50,116 @@ export default function CollectionPointView({ bundles, onRefreshBoard, onBanner 
   }
 
   return (
-    <div className="board-grid">
-      <section className="panel">
-        <div className="panel-header">
-          <div>
-            <h2>Add Stock at a Collection Point</h2>
-            <p className="muted">Post donated blankets or jackets ready for pickup.</p>
-          </div>
+    <div className="stack-col">
+      <div>
+        <h1 className="t-headline-lg">Stock &amp; Drop-offs</h1>
+        <p className="t-body-md text-muted">
+          Add collection-point inventory or adjust counts on available bundles.
+        </p>
+      </div>
+
+      {errorMsg && (
+        <div className="banner-inline error" role="alert">
+          <span>{errorMsg}</span>
         </div>
+      )}
 
-        {errorMsg && (
-          <div className="alert alert-error" role="alert">
-            {errorMsg}
-          </div>
-        )}
-
-        <form onSubmit={handleAddStock} className="stack-form">
-          <label>
-            <span>Collection point name</span>
-            <input
-              type="text"
-              placeholder="e.g. Indiranagar Metro Gate 2"
-              value={collectionPoint}
-              onChange={(e) => setCollectionPoint(e.target.value)}
-              disabled={submitting}
-              required
-            />
-          </label>
-
-          <label>
-            <span>Item type</span>
-            <select
-              value={itemType}
-              onChange={(e) => setItemType(e.target.value)}
-              disabled={submitting}
-            >
-              <option value="blanket">Blankets</option>
-              <option value="jacket">Jackets</option>
-            </select>
-          </label>
-
-          <label>
-            <span>Quantity</span>
-            <input
-              type="number"
-              min={1}
-              step={1}
-              value={quantity}
-              onChange={(e) => setQuantity(e.target.value)}
-              disabled={submitting}
-              required
-            />
-          </label>
-
-          <button type="submit" className="btn btn-primary" disabled={submitting}>
-            {submitting ? "Adding..." : "Add Stock"}
-          </button>
-        </form>
-      </section>
-
-      <section className="panel">
-        <div className="panel-header">
+      <div className="two-col-desktop">
+        <section className="card">
           <div>
-            <h2>Update Available Bundles</h2>
-            <p className="muted">Adjust counts on bundles that have not been claimed yet.</p>
+            <h2 className="t-headline-md">Add stock at a drop-off point</h2>
+            <p className="t-body-md text-muted">
+              Post donated blankets or jackets ready for volunteer pickup.
+            </p>
           </div>
-        </div>
 
-        {availableBundles.length === 0 ? (
-          <p className="empty-state">No available bundles right now.</p>
-        ) : (
-          <div className="card-list">
-            {availableBundles.map((bundle) => {
+          <form onSubmit={handleAddStock} className="stack-col">
+            <label className="field">
+              <span className="field-label">Collection point name</span>
+              <input
+                type="text"
+                className="input-control"
+                placeholder="e.g. Indiranagar Metro Gate 2"
+                value={collectionPoint}
+                onChange={(e) => setCollectionPoint(e.target.value)}
+                disabled={submitting}
+                required
+              />
+            </label>
+
+            <div className="grid-2">
+              <label className="field">
+                <span className="field-label">Item type</span>
+                <select
+                  className="select-control"
+                  value={itemType}
+                  onChange={(e) => setItemType(e.target.value)}
+                  disabled={submitting}
+                >
+                  <option value="blanket">Blankets</option>
+                  <option value="jacket">Jackets</option>
+                </select>
+              </label>
+
+              <label className="field">
+                <span className="field-label">Quantity</span>
+                <input
+                  type="number"
+                  min={1}
+                  step={1}
+                  inputMode="numeric"
+                  className="input-control t-stat-md"
+                  value={quantity}
+                  onChange={(e) => setQuantity(e.target.value)}
+                  disabled={submitting}
+                  required
+                />
+              </label>
+            </div>
+
+            <button type="submit" className="btn btn-primary btn-full" disabled={submitting}>
+              <span className="material-symbols-outlined" aria-hidden="true">
+                add_location_alt
+              </span>
+              <span>{submitting ? "Adding..." : "Add stock"}</span>
+            </button>
+          </form>
+        </section>
+
+        <section className="stack-col">
+          <div className="row-between">
+            <h2 className="t-headline-md">Available bundles ({availableBundles.length})</h2>
+            <span className="t-body-md text-muted">Editable</span>
+          </div>
+
+          {availableBundles.length === 0 ? (
+            <div className="card empty-card">
+              <p className="t-body-md text-muted">No available bundles right now.</p>
+            </div>
+          ) : (
+            availableBundles.map((bundle) => {
               const currentDraft = draftQty[bundle.id] ?? String(bundle.quantity);
               return (
-                <article key={bundle.id} className="item-card">
-                  <div className="card-top">
+                <article key={bundle.id} className="card">
+                  <div className="card-head">
                     <div>
-                      <h3>{bundle.collectionPoint}</h3>
-                      <p className="item-meta">
+                      <h3 className="t-headline-md">{bundle.collectionPoint}</h3>
+                      <p className="t-body-md text-muted tabular-nums">
                         <strong>{bundle.quantity}</strong> {bundle.itemType}
                         {bundle.quantity === 1 ? "" : "s"}
                       </p>
                     </div>
-                    <span className="badge badge-available">available</span>
+                    <span className="badge badge-available">Available</span>
                   </div>
 
-                  <div className="inline-update">
+                  <div className="row-gap-sm" style={{ flexWrap: "nowrap" }}>
                     <input
                       type="number"
                       min={1}
                       step={1}
+                      inputMode="numeric"
+                      className="input-control"
+                      style={{ maxWidth: "110px", textAlign: "center" }}
                       aria-label={`Updated quantity for ${bundle.collectionPoint}`}
                       value={currentDraft}
                       onChange={(e) =>
@@ -150,19 +169,20 @@ export default function CollectionPointView({ bundles, onRefreshBoard, onBanner 
                     />
                     <button
                       type="button"
-                      className="btn btn-secondary"
+                      className="btn btn-tertiary btn-sm"
+                      style={{ flex: 1 }}
                       onClick={() => handleUpdateStock(bundle)}
                       disabled={busyId === bundle.id}
                     >
-                      {busyId === bundle.id ? "Saving..." : "Update Qty"}
+                      {busyId === bundle.id ? "Saving..." : "Update qty"}
                     </button>
                   </div>
                 </article>
               );
-            })}
-          </div>
-        )}
-      </section>
+            })
+          )}
+        </section>
+      </div>
     </div>
   );
 }
