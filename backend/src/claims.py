@@ -1,8 +1,10 @@
-"""Lambda handlers for atomic bundle claims and delivery confirmation."""
+"""Lambda handlers for atomic bundle claims, delivery confirmation, and shelter receipt."""
 
 import uuid
 from botocore.exceptions import ClientError
 
+from auth.auth_middleware import require_approved_user
+from auth.permissions import ROLE_ADMIN, ROLE_SHELTER, ROLE_VOLUNTEER, is_admin
 from common import (
     error_response,
     get_bundles_table,
@@ -71,36 +73,6 @@ def _format_conflict_reason(bundle: dict | None, request: dict | None, claim_qty
     )
 
 
-def _validate_claim_inputs(event: dict) -> tuple[dict | None, dict | None]:
-    """Validate path and JSON body fields for a claim request."""
-    bundle_id = get_path_param(event, "id")
-    if not bundle_id:
-        return None, error_response(400, "Bundle ID is required.")
-
-    data, err = parse_json_body(event)
-    if err:
-        return None, err
-
-    volunteer_id, err = require_non_empty_str(data, "volunteerId", "Volunteer ID")
-    if err:
-        return None, err
-
-    request_id, err = require_non_empty_str(data, "requestId", "Shelter request ID")
-    if err:
-        return None, err
-
-    claim_qty, err = parse_whole_int(data.get("claimQty"), "Claim quantity", minimum=1)
-    if err:
-        return None, err
-
-    return {
-        "bundle_id": bundle_id,
-        "volunteer_id": volunteer_id,
-        "request_id": request_id,
-        "claim_qty": claim_qty,
-    }, None
-
-
 def _build_bundle_tx_items(
     bundles_table_name: str,
     bundle: dict,
@@ -114,7 +86,6 @@ def _build_bundle_tx_items(
     bundle_qty = int(bundle["quantity"])
 
     if claim_qty == bundle_qty:
-        # Full claim: transition the existing bundle record directly to claimed.
         tx_items = [
             {
                 "Update": {
@@ -139,8 +110,20 @@ def _build_bundle_tx_items(
         ]
         return tx_items, bundle_id
 
-    # Partial claim: reduce the available bundle and insert a new claimed record.
     claimed_id = str(uuid.uuid4())
+    new_item = {
+        "id": {"S": claimed_id},
+        "collectionPoint": {"S": bundle["collectionPoint"]},
+        "itemType": {"S": bundle["itemType"]},
+        "quantity": {"N": str(claim_qty)},
+        "status": {"S": "claimed"},
+        "volunteerId": {"S": volunteer_id},
+        "assignedRequestId": {"S": request_id},
+        "lastUpdated": {"S": ts},
+    }
+    if bundle.get("donorId"):
+        new_item["donorId"] = {"S": bundle["donorId"]}
+
     tx_items = [
         {
             "Update": {
@@ -159,16 +142,7 @@ def _build_bundle_tx_items(
         {
             "Put": {
                 "TableName": bundles_table_name,
-                "Item": {
-                    "id": {"S": claimed_id},
-                    "collectionPoint": {"S": bundle["collectionPoint"]},
-                    "itemType": {"S": bundle["itemType"]},
-                    "quantity": {"N": str(claim_qty)},
-                    "status": {"S": "claimed"},
-                    "volunteerId": {"S": volunteer_id},
-                    "assignedRequestId": {"S": request_id},
-                    "lastUpdated": {"S": ts},
-                },
+                "Item": new_item,
                 "ConditionExpression": "attribute_not_exists(id)",
             }
         },
@@ -230,17 +204,8 @@ def _build_request_tx_item(
     }
 
 
-def claim_bundle(event, context):
-    """Atomically claim `claimQty` units from a bundle for a shelter request."""
-    params, err = _validate_claim_inputs(event)
-    if err:
-        return err
-
-    bundle_id = params["bundle_id"]
-    volunteer_id = params["volunteer_id"]
-    request_id = params["request_id"]
-    claim_qty = params["claim_qty"]
-
+def execute_atomic_claim(bundle_id: str, volunteer_id: str, request_id: str, claim_qty: int) -> dict:
+    """Run the atomic DynamoDB claim transaction (shared by volunteer claims and admin allocation)."""
     bundles_table = get_bundles_table()
     requests_table = get_requests_table()
 
@@ -296,24 +261,60 @@ def claim_bundle(event, context):
         return error_response(500, "Could not complete claim. Please try again.")
 
 
+def claim_bundle(event, context):
+    """Volunteer-only: atomically claim `claimQty` using volunteerId from verified identity."""
+    identity, _, err = require_approved_user(event, (ROLE_VOLUNTEER,))
+    if err:
+        return err
+
+    bundle_id = get_path_param(event, "id")
+    if not bundle_id:
+        return error_response(400, "Bundle ID is required.")
+
+    data, err = parse_json_body(event)
+    if err:
+        return err
+
+    request_id, err = require_non_empty_str(data, "requestId", "Shelter request ID")
+    if err:
+        return err
+
+    claim_qty, err = parse_whole_int(data.get("claimQty"), "Claim quantity", minimum=1)
+    if err:
+        return err
+
+    # Always take volunteerId from verified identity, never from the request body.
+    return execute_atomic_claim(bundle_id, identity["userId"], request_id, claim_qty)
+
+
 def deliver_bundle(event, context):
-    """Mark a claimed bundle as delivered."""
+    """Mark a claimed bundle delivered with atomic DynamoDB ownership check."""
+    identity, _, err = require_approved_user(event, (ROLE_VOLUNTEER, ROLE_ADMIN))
+    if err:
+        return err
+
     bundle_id = get_path_param(event, "id")
     if not bundle_id:
         return error_response(400, "Bundle ID is required.")
 
     table = get_bundles_table()
+    cond_expr = "attribute_exists(id) AND #s = :claimed"
+    expr_values = {
+        ":delivered": "delivered",
+        ":claimed": "claimed",
+        ":ts": now_iso(),
+    }
+    if not is_admin(identity):
+        cond_expr += " AND volunteerId = :vid"
+        expr_values[":vid"] = identity["userId"]
+
     try:
         res = table.update_item(
             Key={"id": bundle_id},
             UpdateExpression="SET #s = :delivered, lastUpdated = :ts",
-            ConditionExpression="attribute_exists(id) AND #s = :claimed",
+            ConditionExpression=cond_expr,
             ExpressionAttributeNames={"#s": "status"},
-            ExpressionAttributeValues={
-                ":delivered": "delivered",
-                ":claimed": "claimed",
-                ":ts": now_iso(),
-            },
+            ExpressionAttributeValues=expr_values,
             ReturnValues="ALL_NEW",
         )
         return json_response(
@@ -328,11 +329,99 @@ def deliver_bundle(event, context):
             existing = table.get_item(Key={"id": bundle_id}).get("Item")
             if not existing:
                 return error_response(404, "Bundle not found.")
+            if not is_admin(identity) and existing.get("volunteerId") != identity["userId"]:
+                return error_response(403, "You can only mark your own claimed pickups delivered.")
             if existing.get("status") == "delivered":
                 return error_response(409, "This bundle has already been marked delivered.")
-            return error_response(
-                409,
-                "Only a claimed bundle can be marked delivered.",
-            )
+            return error_response(409, "Only a claimed bundle can be marked delivered.")
         print(f"deliver_bundle error: {exc}")
         return error_response(500, "Could not mark bundle delivered. Please try again.")
+
+
+def confirm_receipt(event, context):
+    """Confirm shelter receipt atomically (only delivered, unconfirmed, and owned by shelter)."""
+    identity, _, err = require_approved_user(event, (ROLE_SHELTER, ROLE_ADMIN))
+    if err:
+        return err
+
+    bundle_id = get_path_param(event, "id")
+    if not bundle_id:
+        return error_response(400, "Bundle ID is required.")
+
+    bundles_table = get_bundles_table()
+    requests_table = get_requests_table()
+
+    bundle = bundles_table.get_item(Key={"id": bundle_id}).get("Item")
+    if not bundle:
+        return error_response(404, "Bundle not found.")
+
+    req_id = bundle.get("assignedRequestId")
+    if not req_id:
+        return error_response(409, "This bundle is not assigned to a shelter request.")
+
+    if bundle.get("status") != "delivered":
+        return error_response(409, "Only delivered bundles can have receipt confirmed.")
+
+    if bundle.get("deliveryConfirmedAt"):
+        return error_response(409, "Receipt has already been confirmed.")
+
+    ts = now_iso()
+    req_condition = "attribute_exists(id)"
+    req_values = {}
+    if not is_admin(identity):
+        req_condition += " AND shelterUserId = :uid"
+        req_values[":uid"] = {"S": identity["userId"]}
+
+    condition_check = {
+        "TableName": requests_table.name,
+        "Key": {"id": {"S": req_id}},
+        "ConditionExpression": req_condition,
+    }
+    if req_values:
+        condition_check["ExpressionAttributeValues"] = req_values
+
+    tx_items = [
+        {"ConditionCheck": condition_check},
+        {
+            "Update": {
+                "TableName": bundles_table.name,
+                "Key": {"id": {"S": bundle_id}},
+                "UpdateExpression": "SET deliveryConfirmedAt = :ts, lastUpdated = :ts",
+                "ConditionExpression": (
+                    "attribute_exists(id) AND #s = :delivered "
+                    "AND attribute_not_exists(deliveryConfirmedAt) "
+                    "AND assignedRequestId = :rid"
+                ),
+                "ExpressionAttributeNames": {"#s": "status"},
+                "ExpressionAttributeValues": {
+                    ":delivered": {"S": "delivered"},
+                    ":rid": {"S": req_id},
+                    ":ts": {"S": ts},
+                },
+            }
+        },
+    ]
+
+    try:
+        get_dynamodb_client().transact_write_items(TransactItems=tx_items)
+        updated = bundles_table.get_item(Key={"id": bundle_id}).get("Item")
+        return json_response(
+            200,
+            {
+                "message": "Delivery receipt confirmed.",
+                "bundle": updated,
+            },
+        )
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "TransactionCanceledException":
+            latest_bundle = bundles_table.get_item(Key={"id": bundle_id}).get("Item")
+            latest_req = requests_table.get_item(Key={"id": req_id}).get("Item")
+            if not latest_req or (
+                not is_admin(identity) and latest_req.get("shelterUserId") != identity["userId"]
+            ):
+                return error_response(403, "You can only confirm deliveries to your own shelter.")
+            if latest_bundle and latest_bundle.get("deliveryConfirmedAt"):
+                return error_response(409, "Receipt has already been confirmed.")
+            return error_response(409, "Could not confirm delivery receipt. Please refresh.")
+        print(f"confirm_receipt error: {exc}")
+        return error_response(500, "Could not confirm receipt. Please try again.")

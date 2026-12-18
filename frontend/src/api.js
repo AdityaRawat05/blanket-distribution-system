@@ -1,3 +1,5 @@
+import { getAccessToken } from "./auth/authService";
+
 const API_BASE = (import.meta.env.VITE_API_URL || "").replace(/\/+$/, "");
 
 export class ApiError extends Error {
@@ -8,17 +10,26 @@ export class ApiError extends Error {
   }
 }
 
-async function request(path, options = {}) {
+async function request(path, options = {}, { includeAuth = true } = {}) {
   if (!API_BASE) {
     throw new ApiError("VITE_API_URL is not configured.", 0);
   }
 
+  const headers = {
+    "Content-Type": "application/json",
+    ...(options.headers || {}),
+  };
+
+  if (includeAuth) {
+    const token = await getAccessToken();
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+  }
+
   const response = await fetch(`${API_BASE}${path}`, {
-    headers: {
-      "Content-Type": "application/json",
-      ...(options.headers || {}),
-    },
     ...options,
+    headers,
   });
 
   let data = null;
@@ -35,6 +46,10 @@ async function request(path, options = {}) {
   }
 
   return data;
+}
+
+export function fetchPublicActivity() {
+  return request("/public/activity", {}, { includeAuth: false });
 }
 
 export function fetchBundles() {
@@ -86,7 +101,38 @@ export function deliverBundle(bundleId) {
   });
 }
 
-export function fetchPickups(volunteerId) {
-  const qs = new URLSearchParams({ volunteerId }).toString();
-  return request(`/pickups?${qs}`);
+export function confirmReceipt(bundleId) {
+  return request(`/bundles/${encodeURIComponent(bundleId)}/confirm-receipt`, {
+    method: "POST",
+  });
+}
+
+export function fetchPickups() {
+  return request("/pickups");
+}
+
+export function fetchDonations() {
+  return request("/donations");
+}
+
+export function fetchDeliveries() {
+  return request("/deliveries");
+}
+
+export function fetchAdminUsers() {
+  return request("/admin/users");
+}
+
+export function updateUserStatus(userId, status) {
+  return request(`/admin/users/${encodeURIComponent(userId)}`, {
+    method: "PATCH",
+    body: JSON.stringify({ status }),
+  });
+}
+
+export function assignBundle(bundleId, payload) {
+  return request(`/admin/bundles/${encodeURIComponent(bundleId)}/assign`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
 }

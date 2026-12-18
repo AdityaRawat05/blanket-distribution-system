@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useAuth } from "../auth/AuthContext";
 
 function formatTimestamp(iso) {
   if (!iso) return "";
@@ -13,8 +14,11 @@ function formatTimestamp(iso) {
 }
 
 export default function BoardView({ bundles, requests, requestsById, onStartClaim }) {
+  const { role, status } = useAuth();
   const [statusFilter, setStatusFilter] = useState("all");
   const [itemFilter, setItemFilter] = useState("all");
+
+  const canClaim = role === "volunteer" && status === "approved";
 
   const filteredBundles = bundles.filter((b) => {
     const matchStatus = statusFilter === "all" || b.status === statusFilter;
@@ -37,14 +41,14 @@ export default function BoardView({ bundles, requests, requestsById, onStartClai
             </p>
           </div>
           <div className="filter-row">
-            {["all", "available", "claimed", "delivered"].map((status) => (
+            {["all", "available", "claimed", "delivered"].map((st) => (
               <button
-                key={status}
+                key={st}
                 type="button"
-                className={`pill-btn ${statusFilter === status ? "active" : ""}`}
-                onClick={() => setStatusFilter(status)}
+                className={`pill-btn ${statusFilter === st ? "active" : ""}`}
+                onClick={() => setStatusFilter(st)}
               >
-                {status.charAt(0).toUpperCase() + status.slice(1)}
+                {st.charAt(0).toUpperCase() + st.slice(1)}
               </button>
             ))}
           </div>
@@ -100,7 +104,7 @@ export default function BoardView({ bundles, requests, requestsById, onStartClai
                     <span className="timestamp">
                       Updated {formatTimestamp(bundle.lastUpdated)}
                     </span>
-                    {bundle.status === "available" && (
+                    {canClaim && bundle.status === "available" && (
                       <button
                         type="button"
                         className="btn btn-primary"

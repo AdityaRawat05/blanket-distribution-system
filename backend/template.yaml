@@ -1,16 +1,27 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
-Description: Blanket Run - Winter relief coordination API (HTTP API + Lambda + DynamoDB)
+Description: Blanket Run - Winter relief coordination API (HTTP API + Lambda + DynamoDB + Auth)
 
 Parameters:
   DynamoDbEndpoint:
     Type: String
     Default: ""
-    Description: Leave empty in AWS; set to LocalStack URL (e.g. http://host.docker.internal:4566) for local SAM dev.
+    Description: Leave empty in AWS; set to LocalStack URL for local SAM dev.
   CorsAllowOrigin:
     Type: String
     Default: "*"
     Description: Allowed CORS origin for the frontend app.
+  AuthMode:
+    Type: String
+    Default: "local"
+    AllowedValues:
+      - local
+      - cognito
+    Description: Authentication provider ('local' for local dev only; 'cognito' for AWS production).
+
+Conditions:
+  IsLocalMode: !Equals [!Ref AuthMode, "local"]
+  IsCognitoMode: !Equals [!Ref AuthMode, "cognito"]
 
 Globals:
   Function:
@@ -22,8 +33,11 @@ Globals:
       Variables:
         BUNDLES_TABLE: !Ref BundlesTable
         REQUESTS_TABLE: !Ref RequestsTable
+        USERS_TABLE: !Ref UsersTable
         DYNAMODB_ENDPOINT: !Ref DynamoDbEndpoint
         CORS_ALLOW_ORIGIN: !Ref CorsAllowOrigin
+        AUTH_MODE: !Ref AuthMode
+        LOCAL_JWT_SECRET: !If [IsLocalMode, "", !Ref "AWS::NoValue"]
 
 Resources:
   BundlesTable:
@@ -48,6 +62,96 @@ Resources:
         - AttributeName: id
           KeyType: HASH
 
+  UsersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: email
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: EmailIndex
+          KeySchema:
+            - AttributeName: email
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+
+  BlanketRunUserPool:
+    Type: AWS::Cognito::UserPool
+    Condition: IsCognitoMode
+    Properties:
+      UserPoolName: !Sub "${AWS::StackName}-users"
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+      Schema:
+        - Name: name
+          AttributeDataType: String
+          Required: true
+          Mutable: true
+        - Name: requestedRole
+          AttributeDataType: String
+          Required: false
+          Mutable: false
+        - Name: organizationName
+          AttributeDataType: String
+          Required: false
+          Mutable: false
+      LambdaConfig:
+        PostConfirmation: !GetAtt CognitoPostConfirmationFunction.Arn
+
+  BlanketRunUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Condition: IsCognitoMode
+    Properties:
+      ClientName: !Sub "${AWS::StackName}-web-client"
+      UserPoolId: !Ref BlanketRunUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+
+  BlanketRunAdminGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Condition: IsCognitoMode
+    Properties:
+      GroupName: admin
+      UserPoolId: !Ref BlanketRunUserPool
+      Description: Blanket Run administrators
+
+  CognitoPostConfirmationFunction:
+    Type: AWS::Serverless::Function
+    Condition: IsCognitoMode
+    Properties:
+      Handler: auth.cognito_auth.post_confirmation_trigger
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref UsersTable
+
+  CognitoPostConfirmationPermission:
+    Type: AWS::Lambda::Permission
+    Condition: IsCognitoMode
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref CognitoPostConfirmationFunction
+      Principal: cognito-idp.amazonaws.com
+      SourceArn: !GetAtt BlanketRunUserPool.Arn
+
   BlanketRunApi:
     Type: AWS::Serverless::HttpApi
     Properties:
@@ -62,12 +166,107 @@ Resources:
           - OPTIONS
         AllowHeaders:
           - Content-Type
+          - Authorization
+      Auth:
+        DefaultAuthorizer: CognitoAuthorizer
+        Authorizers:
+          CognitoAuthorizer:
+            IdentitySource: "$request.header.Authorization"
+            JwtConfiguration:
+              issuer: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${BlanketRunUserPool}"
+              audience:
+                - !Ref BlanketRunUserPoolClient
 
+  # --- Public Endpoint (unauthenticated, aggregate only) ---
+  GetPublicActivityFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: public.get_activity
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref BundlesTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref RequestsTable
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunApi
+            Path: /public/activity
+            Method: GET
+            Auth:
+              Authorizer: NONE
+
+  # --- Local Dev Auth Endpoints (never deployed in cognito mode) ---
+  LocalSignupFunction:
+    Type: AWS::Serverless::Function
+    Condition: IsLocalMode
+    Properties:
+      Handler: auth.local_auth.signup
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref UsersTable
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunApi
+            Path: /auth/signup
+            Method: POST
+
+  LocalLoginFunction:
+    Type: AWS::Serverless::Function
+    Condition: IsLocalMode
+    Properties:
+      Handler: auth.local_auth.login
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref UsersTable
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunApi
+            Path: /auth/login
+            Method: POST
+
+  LocalLogoutFunction:
+    Type: AWS::Serverless::Function
+    Condition: IsLocalMode
+    Properties:
+      Handler: auth.local_auth.logout
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunApi
+            Path: /auth/logout
+            Method: POST
+
+  # --- Authenticated Profile Endpoint (works for pending & approved users) ---
+  GetMeFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: auth.auth_middleware.get_me
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref UsersTable
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunApi
+            Path: /auth/me
+            Method: GET
+
+  # --- Bundles, Pickups, Donations, Deliveries ---
   ListBundlesFunction:
     Type: AWS::Serverless::Function
     Properties:
       Handler: bundles.list_bundles
       Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref UsersTable
         - DynamoDBReadPolicy:
             TableName: !Ref BundlesTable
       Events:
@@ -83,6 +282,8 @@ Resources:
     Properties:
       Handler: bundles.add_bundle
       Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref UsersTable
         - DynamoDBCrudPolicy:
             TableName: !Ref BundlesTable
       Events:
@@ -98,6 +299,8 @@ Resources:
     Properties:
       Handler: bundles.update_bundle
       Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref UsersTable
         - DynamoDBCrudPolicy:
             TableName: !Ref BundlesTable
       Events:
@@ -114,6 +317,8 @@ Resources:
       Handler: bundles.list_pickups
       Policies:
         - DynamoDBReadPolicy:
+            TableName: !Ref UsersTable
+        - DynamoDBReadPolicy:
             TableName: !Ref BundlesTable
       Events:
         Api:
@@ -123,11 +328,50 @@ Resources:
             Path: /pickups
             Method: GET
 
+  ListDonationsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: bundles.list_donations
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref UsersTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref BundlesTable
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunApi
+            Path: /donations
+            Method: GET
+
+  ListDeliveriesFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: bundles.list_deliveries
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref UsersTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref BundlesTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref RequestsTable
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunApi
+            Path: /deliveries
+            Method: GET
+
+  # --- Requests ---
   ListRequestsFunction:
     Type: AWS::Serverless::Function
     Properties:
       Handler: requests_handler.list_requests
       Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref UsersTable
         - DynamoDBReadPolicy:
             TableName: !Ref RequestsTable
       Events:
@@ -143,6 +387,8 @@ Resources:
     Properties:
       Handler: requests_handler.add_request
       Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref UsersTable
         - DynamoDBCrudPolicy:
             TableName: !Ref RequestsTable
       Events:
@@ -158,6 +404,8 @@ Resources:
     Properties:
       Handler: requests_handler.update_request
       Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref UsersTable
         - DynamoDBCrudPolicy:
             TableName: !Ref RequestsTable
       Events:
@@ -168,11 +416,14 @@ Resources:
             Path: /requests/{id}
             Method: PATCH
 
+  # --- Claims, Delivery, Shelter Receipt ---
   ClaimBundleFunction:
     Type: AWS::Serverless::Function
     Properties:
       Handler: claims.claim_bundle
       Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref UsersTable
         - DynamoDBCrudPolicy:
             TableName: !Ref BundlesTable
         - DynamoDBCrudPolicy:
@@ -190,6 +441,8 @@ Resources:
     Properties:
       Handler: claims.deliver_bundle
       Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref UsersTable
         - DynamoDBCrudPolicy:
             TableName: !Ref BundlesTable
       Events:
@@ -198,6 +451,75 @@ Resources:
           Properties:
             ApiId: !Ref BlanketRunApi
             Path: /bundles/{id}/deliver
+            Method: POST
+
+  ConfirmReceiptFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: claims.confirm_receipt
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref UsersTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref BundlesTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref RequestsTable
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunApi
+            Path: /bundles/{id}/confirm-receipt
+            Method: POST
+
+  # --- Admin ---
+  AdminListUsersFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: admin.list_users
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref UsersTable
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunApi
+            Path: /admin/users
+            Method: GET
+
+  AdminUpdateUserStatusFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: admin.update_user_status
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref UsersTable
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunApi
+            Path: /admin/users/{userId}
+            Method: PATCH
+
+  AdminAssignBundleFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: admin.assign_bundle
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref UsersTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref BundlesTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref RequestsTable
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunApi
+            Path: /admin/bundles/{id}/assign
             Method: POST
 
 Outputs:
@@ -210,3 +532,14 @@ Outputs:
   RequestsTableName:
     Description: DynamoDB table name for shelter requests
     Value: !Ref RequestsTable
+  UsersTableName:
+    Description: DynamoDB table name for user profiles
+    Value: !Ref UsersTable
+  CognitoUserPoolId:
+    Condition: IsCognitoMode
+    Description: Cognito User Pool ID (cognito mode only)
+    Value: !Ref BlanketRunUserPool
+  CognitoUserPoolClientId:
+    Condition: IsCognitoMode
+    Description: Cognito App Client ID (cognito mode only)
+    Value: !Ref BlanketRunUserPoolClient

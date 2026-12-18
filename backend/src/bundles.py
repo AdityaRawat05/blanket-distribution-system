@@ -1,13 +1,24 @@
-"""Lambda handlers for collection-point Bundles and volunteer Pickups."""
+"""Lambda handlers for collection-point Bundles, Pickups, Donations, and Deliveries."""
 
 import uuid
 from boto3.dynamodb.conditions import Attr
 from botocore.exceptions import ClientError
 
+from auth.auth_middleware import require_approved_user
+from auth.permissions import (
+    ALL_ROLES,
+    ROLE_ADMIN,
+    ROLE_DONOR,
+    ROLE_SHELTER,
+    ROLE_VOLUNTEER,
+    is_admin,
+    trim_bundle_for_viewer,
+)
 from common import (
     error_response,
     get_bundles_table,
     get_path_param,
+    get_requests_table,
     is_conditional_check_failed,
     json_response,
     now_iso,
@@ -20,9 +31,13 @@ from common import (
 
 
 def list_bundles(event, context):
-    """Return all bundles sorted by most recently updated."""
+    """Return bundles for authenticated approved users, trimming donorId/volunteerId."""
+    identity, _, err = require_approved_user(event, ALL_ROLES)
+    if err:
+        return err
+
     try:
-        items = scan_all(get_bundles_table())
+        items = [trim_bundle_for_viewer(b, identity) for b in scan_all(get_bundles_table())]
         return json_response(200, {"bundles": items})
     except Exception as exc:
         print(f"list_bundles error: {exc}")
@@ -30,7 +45,11 @@ def list_bundles(event, context):
 
 
 def add_bundle(event, context):
-    """Add new available stock at a collection point."""
+    """Add new available stock (donors set donorId from verified identity; admins manage stock)."""
+    identity, _, err = require_approved_user(event, (ROLE_DONOR, ROLE_ADMIN))
+    if err:
+        return err
+
     data, err = parse_json_body(event)
     if err:
         return err
@@ -55,6 +74,8 @@ def add_bundle(event, context):
         "status": "available",
         "lastUpdated": now_iso(),
     }
+    if identity["role"] == ROLE_DONOR:
+        item["donorId"] = identity["userId"]
 
     try:
         get_bundles_table().put_item(Item=item)
@@ -65,7 +86,11 @@ def add_bundle(event, context):
 
 
 def update_bundle(event, context):
-    """Update quantity, itemType, or collectionPoint of an available bundle."""
+    """Admin-only: update quantity, itemType, or collectionPoint of an available bundle."""
+    _, _, err = require_approved_user(event, (ROLE_ADMIN,))
+    if err:
+        return err
+
     bundle_id = get_path_param(event, "id")
     if not bundle_id:
         return error_response(400, "Bundle ID is required.")
@@ -135,26 +160,70 @@ def update_bundle(event, context):
 
 
 def list_pickups(event, context):
-    """List claimed and delivered bundles for a given volunteerId."""
-    query = event.get("queryStringParameters") or {}
-    volunteer_id = query.get("volunteerId")
-    if not isinstance(volunteer_id, str) or not volunteer_id.strip():
-        return error_response(400, "Query parameter 'volunteerId' is required.")
+    """List claimed/delivered pickups for the signed-in volunteer (or all for admin)."""
+    identity, _, err = require_approved_user(event, (ROLE_VOLUNTEER, ROLE_ADMIN))
+    if err:
+        return err
 
-    vid = volunteer_id.strip()
-    table = get_bundles_table()
     try:
-        items = []
-        res = table.scan(FilterExpression=Attr("volunteerId").eq(vid))
-        items.extend(res.get("Items", []))
-        while "LastEvaluatedKey" in res:
-            res = table.scan(
-                FilterExpression=Attr("volunteerId").eq(vid),
-                ExclusiveStartKey=res["LastEvaluatedKey"],
-            )
-            items.extend(res.get("Items", []))
-        items.sort(key=lambda x: x.get("lastUpdated", ""), reverse=True)
+        all_bundles = scan_all(get_bundles_table())
+        if is_admin(identity):
+            query = event.get("queryStringParameters") or {}
+            filter_vid = query.get("volunteerId")
+            if isinstance(filter_vid, str) and filter_vid.strip():
+                items = [b for b in all_bundles if b.get("volunteerId") == filter_vid.strip()]
+            else:
+                items = [b for b in all_bundles if b.get("volunteerId")]
+        else:
+            vid = identity["userId"]
+            items = [b for b in all_bundles if b.get("volunteerId") == vid]
         return json_response(200, {"pickups": items})
     except Exception as exc:
         print(f"list_pickups error: {exc}")
         return error_response(500, "Could not load your pickups. Please try again.")
+
+
+def list_donations(event, context):
+    """List bundles donated by the signed-in donor (or all donated bundles for admin)."""
+    identity, _, err = require_approved_user(event, (ROLE_DONOR, ROLE_ADMIN))
+    if err:
+        return err
+
+    try:
+        all_bundles = scan_all(get_bundles_table())
+        if is_admin(identity):
+            items = [b for b in all_bundles if b.get("donorId")]
+        else:
+            uid = identity["userId"]
+            items = [b for b in all_bundles if b.get("donorId") == uid]
+        return json_response(200, {"donations": items})
+    except Exception as exc:
+        print(f"list_donations error: {exc}")
+        return error_response(500, "Could not load donations. Please try again.")
+
+
+def list_deliveries(event, context):
+    """List incoming claimed/delivered bundles assigned to the signed-in shelter's requests."""
+    identity, _, err = require_approved_user(event, (ROLE_SHELTER, ROLE_ADMIN))
+    if err:
+        return err
+
+    try:
+        all_bundles = scan_all(get_bundles_table())
+        if is_admin(identity):
+            items = [b for b in all_bundles if b.get("assignedRequestId")]
+        else:
+            uid = identity["userId"]
+            my_reqs = get_requests_table().scan(
+                FilterExpression=Attr("shelterUserId").eq(uid)
+            ).get("Items", [])
+            my_req_ids = {r["id"] for r in my_reqs}
+            items = [
+                trim_bundle_for_viewer(b, identity)
+                for b in all_bundles
+                if b.get("assignedRequestId") in my_req_ids
+            ]
+        return json_response(200, {"deliveries": items})
+    except Exception as exc:
+        print(f"list_deliveries error: {exc}")
+        return error_response(500, "Could not load incoming deliveries. Please try again.")

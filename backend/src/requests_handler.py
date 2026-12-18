@@ -1,8 +1,10 @@
-"""Lambda handlers for shelter Requests."""
+"""Lambda handlers for shelter Requests with identity-enforced ownership."""
 
 import uuid
 from botocore.exceptions import ClientError
 
+from auth.auth_middleware import require_approved_user
+from auth.permissions import ALL_ROLES, ROLE_ADMIN, ROLE_SHELTER, is_admin
 from common import (
     error_response,
     get_path_param,
@@ -19,7 +21,11 @@ from common import (
 
 
 def list_requests(event, context):
-    """Return all shelter requests sorted by most recently updated."""
+    """Return all shelter requests for authenticated approved users."""
+    _, _, err = require_approved_user(event, ALL_ROLES)
+    if err:
+        return err
+
     try:
         items = scan_all(get_requests_table())
         return json_response(200, {"requests": items})
@@ -29,12 +35,12 @@ def list_requests(event, context):
 
 
 def add_request(event, context):
-    """Create a new open shelter need."""
-    data, err = parse_json_body(event)
+    """Create a new open shelter need (shelterName & shelterUserId come from verified identity)."""
+    identity, profile, err = require_approved_user(event, (ROLE_SHELTER, ROLE_ADMIN))
     if err:
         return err
 
-    shelter_name, err = require_non_empty_str(data, "shelterName", "Shelter name")
+    data, err = parse_json_body(event)
     if err:
         return err
 
@@ -46,9 +52,23 @@ def add_request(event, context):
     if err:
         return err
 
+    if is_admin(identity):
+        shelter_name, err = require_non_empty_str(data, "shelterName", "Shelter name")
+        if err:
+            return err
+        shelter_user_id = (
+            data.get("shelterUserId").strip()
+            if isinstance(data.get("shelterUserId"), str) and data.get("shelterUserId").strip()
+            else identity["userId"]
+        )
+    else:
+        shelter_name = profile.get("organizationName") or profile.get("name")
+        shelter_user_id = identity["userId"]
+
     item = {
         "id": str(uuid.uuid4()),
         "shelterName": shelter_name,
+        "shelterUserId": shelter_user_id,
         "itemType": item_type,
         "quantityNeeded": qty_needed,
         "status": "open",
@@ -64,7 +84,11 @@ def add_request(event, context):
 
 
 def update_request(event, context):
-    """Update a shelter's needed quantity (0 closes the request). Does not touch existing claims."""
+    """Update a shelter's needed quantity with atomic DynamoDB ownership check."""
+    identity, _, err = require_approved_user(event, (ROLE_SHELTER, ROLE_ADMIN))
+    if err:
+        return err
+
     request_id = get_path_param(event, "id")
     if not request_id:
         return error_response(400, "Request ID is required.")
@@ -80,22 +104,31 @@ def update_request(event, context):
     new_status = "closed" if qty_needed == 0 else "open"
     table = get_requests_table()
 
+    cond_expr = "attribute_exists(id)"
+    expr_values = {
+        ":q": qty_needed,
+        ":status": new_status,
+        ":ts": now_iso(),
+    }
+    if not is_admin(identity):
+        cond_expr += " AND shelterUserId = :uid"
+        expr_values[":uid"] = identity["userId"]
+
     try:
         res = table.update_item(
             Key={"id": request_id},
             UpdateExpression="SET quantityNeeded = :q, #s = :status, lastUpdated = :ts",
-            ConditionExpression="attribute_exists(id)",
+            ConditionExpression=cond_expr,
             ExpressionAttributeNames={"#s": "status"},
-            ExpressionAttributeValues={
-                ":q": qty_needed,
-                ":status": new_status,
-                ":ts": now_iso(),
-            },
+            ExpressionAttributeValues=expr_values,
             ReturnValues="ALL_NEW",
         )
         return json_response(200, {"request": res["Attributes"]})
     except ClientError as exc:
         if is_conditional_check_failed(exc):
-            return error_response(404, "Shelter request not found.")
+            existing = table.get_item(Key={"id": request_id}).get("Item")
+            if not existing:
+                return error_response(404, "Shelter request not found.")
+            return error_response(403, "You can only update your own shelter's requests.")
         print(f"update_request error: {exc}")
         return error_response(500, "Could not update shelter request. Please try again.")

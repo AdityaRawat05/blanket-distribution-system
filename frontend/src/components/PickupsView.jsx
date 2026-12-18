@@ -1,43 +1,30 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { deliverBundle, fetchPickups } from "../api";
-import { getSavedVolunteer, saveVolunteerName } from "../volunteer";
+import { useAuth } from "../auth/AuthContext";
 
 export default function PickupsView({ requestsById, onRefreshBoard, onBanner }) {
-  const [volunteer, setVolunteer] = useState(() => getSavedVolunteer());
-  const [nameInput, setNameInput] = useState(() => getSavedVolunteer().name);
+  const { user } = useAuth();
   const [pickups, setPickups] = useState([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState("");
   const [errorMsg, setErrorMsg] = useState("");
 
-  async function loadPickups(vid) {
-    if (!vid) {
-      setPickups([]);
-      return;
-    }
+  const loadPickups = useCallback(async () => {
     setLoading(true);
     setErrorMsg("");
     try {
-      const data = await fetchPickups(vid);
+      const data = await fetchPickups();
       setPickups(data.pickups || []);
     } catch (err) {
       setErrorMsg(err.message || "Could not load your pickups.");
     } finally {
       setLoading(false);
     }
-  }
+  }, []);
 
   useEffect(() => {
-    loadPickups(volunteer.volunteerId);
-  }, [volunteer.volunteerId]);
-
-  function handleSaveName(e) {
-    e.preventDefault();
-    if (!nameInput.trim()) return;
-    const saved = saveVolunteerName(nameInput);
-    setVolunteer(saved);
-    loadPickups(saved.volunteerId);
-  }
+    loadPickups();
+  }, [loadPickups]);
 
   async function handleDeliver(bundleId) {
     setBusyId(bundleId);
@@ -45,10 +32,10 @@ export default function PickupsView({ requestsById, onRefreshBoard, onBanner }) 
     try {
       const res = await deliverBundle(bundleId);
       onBanner("success", res.message || "Marked as delivered!");
-      await Promise.all([loadPickups(volunteer.volunteerId), onRefreshBoard()]);
+      await Promise.all([loadPickups(), onRefreshBoard()]);
     } catch (err) {
       setErrorMsg(err.message || "Could not mark delivered.");
-      await loadPickups(volunteer.volunteerId);
+      await loadPickups();
     } finally {
       setBusyId("");
     }
@@ -59,36 +46,17 @@ export default function PickupsView({ requestsById, onRefreshBoard, onBanner }) 
       <div className="panel-header">
         <div>
           <h2>My Pickups</h2>
-          <p className="muted">
-            {volunteer.name
-              ? `Signed in on this browser as ${volunteer.name}`
-              : "Enter your name once to view and deliver your claimed bundles."}
-          </p>
+          <p className="muted">Claimed & delivered runs for {user?.name}</p>
         </div>
-        {volunteer.volunteerId && (
-          <button
-            type="button"
-            className="btn btn-secondary"
-            onClick={() => loadPickups(volunteer.volunteerId)}
-            disabled={loading}
-          >
-            {loading ? "Loading..." : "Refresh"}
-          </button>
-        )}
-      </div>
-
-      <form onSubmit={handleSaveName} className="inline-form">
-        <input
-          type="text"
-          placeholder="Your volunteer name"
-          value={nameInput}
-          onChange={(e) => setNameInput(e.target.value)}
-          required
-        />
-        <button type="submit" className="btn btn-primary">
-          {volunteer.volunteerId ? "Update Name" : "Continue"}
+        <button
+          type="button"
+          className="btn btn-secondary"
+          onClick={loadPickups}
+          disabled={loading}
+        >
+          {loading ? "Loading..." : "Refresh"}
         </button>
-      </form>
+      </div>
 
       {errorMsg && (
         <div className="alert alert-error" role="alert">
@@ -96,11 +64,7 @@ export default function PickupsView({ requestsById, onRefreshBoard, onBanner }) 
         </div>
       )}
 
-      {!volunteer.volunteerId ? (
-        <p className="empty-state">
-          Once you claim a bundle (or enter your name above), your pickups will appear here.
-        </p>
-      ) : loading ? (
+      {loading ? (
         <p className="empty-state">Loading your pickups...</p>
       ) : pickups.length === 0 ? (
         <p className="empty-state">
@@ -126,6 +90,10 @@ export default function PickupsView({ requestsById, onRefreshBoard, onBanner }) 
                   </div>
                   <span className={`badge badge-${item.status}`}>{item.status}</span>
                 </div>
+
+                {item.deliveryConfirmedAt && (
+                  <p className="assigned-note">Receipt confirmed by shelter</p>
+                )}
 
                 <div className="card-bottom">
                   <span className="timestamp">ID: {item.id.slice(0, 8)}</span>

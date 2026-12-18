@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { claimBundle } from "../api";
-import { getSavedVolunteer, saveVolunteerName } from "../volunteer";
+import { useAuth } from "../auth/AuthContext";
 
 export default function ClaimModal({ bundle, requests, onClose, onClaimSuccess, onRefresh }) {
+  const { user } = useAuth();
   const matchingOpenRequests = requests.filter(
     (r) => r.status === "open" && r.itemType === bundle.itemType && r.quantityNeeded > 0
   );
@@ -17,7 +18,6 @@ export default function ClaimModal({ bundle, requests, onClose, onClaimSuccess, 
     : 1;
 
   const [claimQty, setClaimQty] = useState(() => String(maxAllowed));
-  const [volunteerName, setVolunteerName] = useState(() => getSavedVolunteer().name);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
 
@@ -37,23 +37,15 @@ export default function ClaimModal({ bundle, requests, onClose, onClaimSuccess, 
       return;
     }
 
-    if (!volunteerName.trim()) {
-      setErrorMsg("Please enter your name so we can track your pickup.");
-      return;
-    }
-
-    const volunteer = saveVolunteerName(volunteerName);
     setSubmitting(true);
     try {
       const result = await claimBundle(bundle.id, {
-        volunteerId: volunteer.volunteerId,
         requestId: selectedRequest.id,
         claimQty: claimQty.trim(),
       });
       onClaimSuccess(result.message || "Bundle claimed!");
     } catch (err) {
       setErrorMsg(err.message || "Could not complete claim.");
-      // Refresh board behind the modal so the user immediately sees updated stock/needs.
       await onRefresh();
     } finally {
       setSubmitting(false);
@@ -101,6 +93,10 @@ export default function ClaimModal({ bundle, requests, onClose, onClaimSuccess, 
           </div>
         ) : (
           <form onSubmit={handleSubmit} className="stack-form">
+            <div className="identity-note">
+              Claiming as <strong>{user?.name}</strong> (verified volunteer)
+            </div>
+
             <label>
               <span>Deliver to shelter</span>
               <select
@@ -117,9 +113,7 @@ export default function ClaimModal({ bundle, requests, onClose, onClaimSuccess, 
             </label>
 
             <label>
-              <span>
-                Quantity to claim (max {maxAllowed})
-              </span>
+              <span>Quantity to claim (max {maxAllowed})</span>
               <input
                 type="number"
                 min={1}
@@ -134,18 +128,6 @@ export default function ClaimModal({ bundle, requests, onClose, onClaimSuccess, 
                 Pre-filled with the smaller of bundle stock ({bundle.quantity}) and shelter need (
                 {selectedRequest?.quantityNeeded ?? 0}).
               </small>
-            </label>
-
-            <label>
-              <span>Your name</span>
-              <input
-                type="text"
-                placeholder="e.g. Aarav"
-                value={volunteerName}
-                onChange={(e) => setVolunteerName(e.target.value)}
-                disabled={submitting}
-                required
-              />
             </label>
 
             <div className="modal-actions">

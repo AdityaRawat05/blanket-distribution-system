@@ -9,6 +9,16 @@ import boto3
 from botocore.exceptions import ClientError
 
 VALID_ITEM_TYPES = ("blanket", "jacket")
+PUBLIC_USER_FIELDS = (
+    "userId",
+    "name",
+    "email",
+    "role",
+    "status",
+    "organizationName",
+    "createdAt",
+    "lastUpdated",
+)
 
 _dynamo_resource = None
 _dynamo_client = None
@@ -60,9 +70,19 @@ def get_requests_table():
     return get_dynamodb_resource().Table(os.environ["REQUESTS_TABLE"])
 
 
+def get_users_table():
+    """Return the DynamoDB Table object for Users."""
+    return get_dynamodb_resource().Table(os.environ["USERS_TABLE"])
+
+
 def now_iso() -> str:
     """Return current UTC timestamp in ISO-8601 format."""
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def sanitize_user(user: dict) -> dict:
+    """Project only safe public user fields; never return passwordHash."""
+    return {field: user[field] for field in PUBLIC_USER_FIELDS if field in user}
 
 
 def _json_default(obj):
@@ -80,7 +100,7 @@ def json_response(status_code: int, payload: dict | list) -> dict:
             "Content-Type": "application/json",
             "Access-Control-Allow-Origin": origin,
             "Access-Control-Allow-Methods": "GET,POST,PATCH,PUT,OPTIONS",
-            "Access-Control-Allow-Headers": "Content-Type",
+            "Access-Control-Allow-Headers": "Content-Type,Authorization",
         },
         "body": json.dumps(payload, default=_json_default),
     }
@@ -92,6 +112,16 @@ def error_response(status_code: int, message: str, extra: dict | None = None) ->
     if extra:
         body.update(extra)
     return json_response(status_code, body)
+
+
+def get_header(event: dict, name: str) -> str | None:
+    """Look up an HTTP header case-insensitively."""
+    headers = event.get("headers") or {}
+    target = name.lower()
+    for key, val in headers.items():
+        if isinstance(key, str) and key.lower() == target and isinstance(val, str):
+            return val
+    return None
 
 
 def parse_json_body(event: dict) -> tuple[dict | None, dict | None]:
