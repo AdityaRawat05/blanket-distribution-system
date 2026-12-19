@@ -137,4 +137,4 @@ def assign_bundle(event, context):
         if claim_qty < 1:
             return error_response(409, "No available units or open need left to assign.")
 
-    return execute_atomic_claim(bundle_id, volunteer_id, request_id, claim_qty)
+    return execute_atomic_claim(bundle_id, volunteer_id, request_id, claim_qty, caller_identity=identity)

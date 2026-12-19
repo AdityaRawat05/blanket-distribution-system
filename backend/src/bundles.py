@@ -30,14 +30,31 @@ from common import (
 )
 
 
+def _get_owned_request_ids(shelter_user_id: str) -> set[str]:
+    """Return all request IDs owned by `shelter_user_id`."""
+    reqs = get_requests_table().scan(
+        FilterExpression=Attr("shelterUserId").eq(shelter_user_id),
+        ProjectionExpression="id",
+    ).get("Items", [])
+    return {r["id"] for r in reqs}
+
+
 def list_bundles(event, context):
-    """Return bundles for authenticated approved users, trimming donorId/volunteerId."""
+    """Return bundles for authenticated approved users, sanitized by viewer role."""
     identity, _, err = require_approved_user(event, ALL_ROLES)
     if err:
         return err
 
     try:
-        items = [trim_bundle_for_viewer(b, identity) for b in scan_all(get_bundles_table())]
+        owned_req_ids = (
+            _get_owned_request_ids(identity["userId"])
+            if identity.get("role") == ROLE_SHELTER
+            else None
+        )
+        items = [
+            trim_bundle_for_viewer(b, identity, owned_req_ids)
+            for b in scan_all(get_bundles_table())
+        ]
         return json_response(200, {"bundles": items})
     except Exception as exc:
         print(f"list_bundles error: {exc}")
@@ -79,7 +96,7 @@ def add_bundle(event, context):
 
     try:
         get_bundles_table().put_item(Item=item)
-        return json_response(201, {"bundle": item})
+        return json_response(201, {"bundle": trim_bundle_for_viewer(item, identity)})
     except Exception as exc:
         print(f"add_bundle error: {exc}")
         return error_response(500, "Could not save bundle. Please try again.")
@@ -87,7 +104,7 @@ def add_bundle(event, context):
 
 def update_bundle(event, context):
     """Admin-only: update quantity, itemType, or collectionPoint of an available bundle."""
-    _, _, err = require_approved_user(event, (ROLE_ADMIN,))
+    identity, _, err = require_approved_user(event, (ROLE_ADMIN,))
     if err:
         return err
 
@@ -145,7 +162,7 @@ def update_bundle(event, context):
             ExpressionAttributeValues=expr_values,
             ReturnValues="ALL_NEW",
         )
-        return json_response(200, {"bundle": res["Attributes"]})
+        return json_response(200, {"bundle": trim_bundle_for_viewer(res["Attributes"], identity)})
     except ClientError as exc:
         if is_conditional_check_failed(exc):
             existing = table.get_item(Key={"id": bundle_id}).get("Item")
@@ -171,12 +188,13 @@ def list_pickups(event, context):
             query = event.get("queryStringParameters") or {}
             filter_vid = query.get("volunteerId")
             if isinstance(filter_vid, str) and filter_vid.strip():
-                items = [b for b in all_bundles if b.get("volunteerId") == filter_vid.strip()]
+                matched = [b for b in all_bundles if b.get("volunteerId") == filter_vid.strip()]
             else:
-                items = [b for b in all_bundles if b.get("volunteerId")]
+                matched = [b for b in all_bundles if b.get("volunteerId")]
         else:
             vid = identity["userId"]
-            items = [b for b in all_bundles if b.get("volunteerId") == vid]
+            matched = [b for b in all_bundles if b.get("volunteerId") == vid]
+        items = [trim_bundle_for_viewer(b, identity) for b in matched]
         return json_response(200, {"pickups": items})
     except Exception as exc:
         print(f"list_pickups error: {exc}")
@@ -192,10 +210,11 @@ def list_donations(event, context):
     try:
         all_bundles = scan_all(get_bundles_table())
         if is_admin(identity):
-            items = [b for b in all_bundles if b.get("donorId")]
+            matched = [b for b in all_bundles if b.get("donorId")]
         else:
             uid = identity["userId"]
-            items = [b for b in all_bundles if b.get("donorId") == uid]
+            matched = [b for b in all_bundles if b.get("donorId") == uid]
+        items = [trim_bundle_for_viewer(b, identity) for b in matched]
         return json_response(200, {"donations": items})
     except Exception as exc:
         print(f"list_donations error: {exc}")
@@ -211,15 +230,15 @@ def list_deliveries(event, context):
     try:
         all_bundles = scan_all(get_bundles_table())
         if is_admin(identity):
-            items = [b for b in all_bundles if b.get("assignedRequestId")]
-        else:
-            uid = identity["userId"]
-            my_reqs = get_requests_table().scan(
-                FilterExpression=Attr("shelterUserId").eq(uid)
-            ).get("Items", [])
-            my_req_ids = {r["id"] for r in my_reqs}
             items = [
                 trim_bundle_for_viewer(b, identity)
+                for b in all_bundles
+                if b.get("assignedRequestId")
+            ]
+        else:
+            my_req_ids = _get_owned_request_ids(identity["userId"])
+            items = [
+                trim_bundle_for_viewer(b, identity, my_req_ids)
                 for b in all_bundles
                 if b.get("assignedRequestId") in my_req_ids
             ]

@@ -15,6 +15,8 @@ backend/.aws-sam/
 .env.local
 .env.*.local
 backend/env.local.json
+samconfig.toml
+backend/samconfig.toml
 
 # LocalStack & OS files
 .localstack/

@@ -45,6 +45,10 @@ export function AuthProvider({ children }) {
     return authService.confirmSignup(payload);
   }, []);
 
+  const resendConfirmationCode = useCallback(async (payload) => {
+    return authService.resendConfirmationCode(payload);
+  }, []);
+
   const value = {
     user,
     role: user?.role || null,
@@ -56,6 +60,7 @@ export function AuthProvider({ children }) {
     signup,
     logout,
     confirmSignup,
+    resendConfirmationCode,
     refreshUser,
   };
 

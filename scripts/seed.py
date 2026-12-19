@@ -136,11 +136,12 @@ def build_seed_data(include_local_users: bool) -> tuple[list[dict], list[dict], 
             },
         ]
 
+    asha_open_req_id = str(uuid.uuid4())
     closed_req_id = str(uuid.uuid4())
 
     requests_data = [
         {
-            "id": str(uuid.uuid4()),
+            "id": asha_open_req_id,
             "shelterName": "Asha Night Shelter (Shivajinagar)",
             "shelterUserId": shelter_asha_id,
             "itemType": "blanket",
@@ -231,6 +232,17 @@ def build_seed_data(include_local_users: bool) -> tuple[list[dict], list[dict], 
         },
         {
             "id": str(uuid.uuid4()),
+            "collectionPoint": "Domlur Community Drop-off",
+            "itemType": "blanket",
+            "quantity": 15,
+            "status": "claimed",
+            "donorId": donor_id,
+            "volunteerId": volunteer_id,
+            "assignedRequestId": asha_open_req_id,
+            "lastUpdated": ts,
+        },
+        {
+            "id": str(uuid.uuid4()),
             "collectionPoint": "MG Road Church Street Drop-off",
             "itemType": "blanket",
             "quantity": 12,
@@ -238,6 +250,8 @@ def build_seed_data(include_local_users: bool) -> tuple[list[dict], list[dict], 
             "donorId": donor_id,
             "volunteerId": volunteer_id,
             "assignedRequestId": closed_req_id,
+            "deliveredAt": ts,
+            "deliveryConfirmedAt": ts,
             "lastUpdated": ts,
         },
     ]

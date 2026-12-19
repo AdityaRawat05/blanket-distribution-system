@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { assignBundle, fetchAdminUsers, updateUserStatus } from "../api";
+import { assignBundle, deliverBundle, fetchAdminUsers, updateUserStatus } from "../api";
 import { useAuth } from "../auth/AuthContext";
 
 function getUserBadge(status) {
@@ -16,6 +16,8 @@ export default function AdminView({ bundles, requests, requestsById, onRefreshBo
   const [busyUserId, setBusyUserId] = useState("");
   const [assignTarget, setAssignTarget] = useState({});
   const [assigningId, setAssigningId] = useState("");
+  const [overrideReasons, setOverrideReasons] = useState({});
+  const [overridingId, setOverridingId] = useState("");
   const [adminTab, setAdminTab] = useState("approvals");
   const [volunteersOpen, setVolunteersOpen] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
@@ -71,6 +73,28 @@ export default function AdminView({ bundles, requests, requestsById, onRefreshBo
       await onRefreshBoard();
     } finally {
       setAssigningId("");
+    }
+  }
+
+  async function handleAdminOverride(bundleId) {
+    const reason = (overrideReasons[bundleId] || "").trim();
+    if (!reason) {
+      setErrorMsg("Enter a short reason before completing an admin delivery override.");
+      return;
+    }
+
+    setOverridingId(bundleId);
+    setErrorMsg("");
+    try {
+      const res = await deliverBundle(bundleId, { adminOverrideReason: reason });
+      setOverrideReasons((prev) => ({ ...prev, [bundleId]: "" }));
+      onBanner("success", res.message || "Delivery completed via admin override.");
+      await onRefreshBoard();
+    } catch (err) {
+      setErrorMsg(err.message || "Could not complete admin override.");
+      await onRefreshBoard();
+    } finally {
+      setOverridingId("");
     }
   }
 
@@ -447,6 +471,35 @@ export default function AdminView({ bundles, requests, requestsById, onRefreshBo
                         {badge.text}
                       </span>
                     </div>
+
+                    {b.adminOverrideReason && (
+                      <p className="t-body-md text-muted">
+                        Admin override: <strong>{b.adminOverrideReason}</strong>
+                      </p>
+                    )}
+
+                    {b.status === "claimed" && (
+                      <div className="row-gap-sm" style={{ flexWrap: "nowrap" }}>
+                        <input
+                          type="text"
+                          className="input-control"
+                          placeholder="Reason for admin override (if no OTP)"
+                          value={overrideReasons[b.id] || ""}
+                          onChange={(e) =>
+                            setOverrideReasons((prev) => ({ ...prev, [b.id]: e.target.value }))
+                          }
+                          disabled={overridingId === b.id}
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => handleAdminOverride(b.id)}
+                          disabled={overridingId === b.id}
+                        >
+                          {overridingId === b.id ? "Saving..." : "Override"}
+                        </button>
+                      </div>
+                    )}
                   </article>
                 );
               })

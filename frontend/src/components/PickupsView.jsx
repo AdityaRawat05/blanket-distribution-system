@@ -23,19 +23,27 @@ export default function PickupsView({
   const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState("active");
   const [expandedId, setExpandedId] = useState("");
+  const [codeInputs, setCodeInputs] = useState({});
+  const [cardErrors, setCardErrors] = useState({});
   const [busyId, setBusyId] = useState("");
   const [errorMsg, setErrorMsg] = useState("");
 
-  const loadPickups = useCallback(async () => {
-    setLoading(true);
-    setErrorMsg("");
+  const loadPickups = useCallback(async ({ silent = false } = {}) => {
+    if (!silent) {
+      setLoading(true);
+      setErrorMsg("");
+    }
     try {
       const data = await fetchPickups();
       setPickups(data.pickups || []);
     } catch (err) {
-      setErrorMsg(err.message || "Could not load your pickups.");
+      if (!silent) {
+        setErrorMsg(err.message || "Could not load your pickups.");
+      }
     } finally {
-      setLoading(false);
+      if (!silent) {
+        setLoading(false);
+      }
     }
   }, []);
 
@@ -43,16 +51,34 @@ export default function PickupsView({
     loadPickups();
   }, [loadPickups]);
 
-  async function handleDeliver(bundleId) {
+  async function handleConfirmDelivery(e, bundleId) {
+    e.preventDefault();
+    const rawCode = (codeInputs[bundleId] || "").replace(/\D+/g, "").slice(0, 6);
+    if (rawCode.length !== 6) {
+      setCardErrors((prev) => ({
+        ...prev,
+        [bundleId]: "Enter the 6-digit handover code shown by the shelter.",
+      }));
+      return;
+    }
+
     setBusyId(bundleId);
+    setCardErrors((prev) => ({ ...prev, [bundleId]: "" }));
     setErrorMsg("");
     try {
-      const res = await deliverBundle(bundleId);
-      onBanner("success", res.message || "Marked as delivered!");
-      await Promise.all([loadPickups(), onRefreshBoard()]);
+      const res = await deliverBundle(bundleId, { code: rawCode });
+      setCodeInputs((prev) => ({ ...prev, [bundleId]: "" }));
+      if (res.bundle) {
+        setPickups((prev) => prev.map((p) => (p.id === bundleId ? res.bundle : p)));
+      }
+      onBanner("success", res.message || "Delivery complete. Thank you!");
+      await Promise.all([loadPickups({ silent: true }), onRefreshBoard()]);
     } catch (err) {
-      setErrorMsg(err.message || "Could not mark delivered.");
-      await loadPickups();
+      setCardErrors((prev) => ({
+        ...prev,
+        [bundleId]: err.message || "Could not verify handover code.",
+      }));
+      await loadPickups({ silent: true });
     } finally {
       setBusyId("");
     }
@@ -86,13 +112,13 @@ export default function PickupsView({
           <div>
             <h1 className="t-headline-lg">My Pickups</h1>
             <p className="t-body-md text-muted">
-              Update your delivery runs from pickup to shelter drop-off.
+              Ask the shelter for their 6-digit handover code at drop-off to confirm delivery.
             </p>
           </div>
           <button
             type="button"
             className="btn btn-icon"
-            onClick={loadPickups}
+            onClick={() => loadPickups()}
             disabled={loading}
             aria-label="Refresh pickups"
           >
@@ -105,7 +131,10 @@ export default function PickupsView({
 
       {/* Summary Counters */}
       <section aria-label="Pickup totals" className="grid-2">
-        <div className="card" style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+        <div
+          className="card"
+          style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}
+        >
           <div>
             <div className="t-stat-lg">{activePickups.length}</div>
             <div className="t-body-md text-muted">Active runs</div>
@@ -120,7 +149,10 @@ export default function PickupsView({
           </span>
         </div>
 
-        <div className="card" style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+        <div
+          className="card"
+          style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}
+        >
           <div>
             <div className="t-stat-lg">{completedPickups.length}</div>
             <div className="t-body-md text-muted">Delivered</div>
@@ -161,7 +193,7 @@ export default function PickupsView({
             className={`tab-item ${tab === "completed" ? "active" : ""}`}
             onClick={() => setTab("completed")}
           >
-            Completed ({completedPickups.length})
+            Done ({completedPickups.length})
           </button>
         </div>
 
@@ -201,6 +233,8 @@ export default function PickupsView({
                   : null;
                 const isExpanded = expandedId === item.id;
                 const isBlanket = item.itemType === "blanket";
+                const codeVal = codeInputs[item.id] || "";
+                const cardErr = cardErrors[item.id] || "";
 
                 return (
                   <article key={item.id} className="card">
@@ -235,11 +269,14 @@ export default function PickupsView({
                       </div>
                       <div className="grid-3">
                         <span className="t-label-md text-primary-dark">Claimed</span>
-                        <span className="t-label-md text-primary-dark" style={{ textAlign: "center" }}>
-                          In transit
+                        <span
+                          className="t-label-md text-primary-dark"
+                          style={{ textAlign: "center" }}
+                        >
+                          At shelter
                         </span>
                         <span className="t-body-md text-muted" style={{ textAlign: "right" }}>
-                          Delivered
+                          Verified
                         </span>
                       </div>
                     </div>
@@ -247,13 +284,19 @@ export default function PickupsView({
                     {/* Route Box */}
                     <div className="sub-box">
                       <div className="row-gap-sm">
-                        <span className="material-symbols-outlined icon-sm text-muted" aria-hidden="true">
+                        <span
+                          className="material-symbols-outlined icon-sm text-muted"
+                          aria-hidden="true"
+                        >
                           location_on
                         </span>
                         <span className="t-body-md">From: {item.collectionPoint}</span>
                       </div>
                       <div className="row-gap-sm">
-                        <span className="material-symbols-outlined icon-sm text-accent" aria-hidden="true">
+                        <span
+                          className="material-symbols-outlined icon-sm text-accent"
+                          aria-hidden="true"
+                        >
                           local_shipping
                         </span>
                         <span className="t-body-md">
@@ -269,37 +312,85 @@ export default function PickupsView({
                           Bundle ID: {item.id}
                         </span>
                         <span className="t-body-md text-muted">
-                          Last updated: {formatShortTime(item.lastUpdated)}
+                          {item.hasActiveCode
+                            ? `Active code issued (${item.attemptsRemaining} tries remaining)`
+                            : "Waiting for shelter to generate handover code"}
                         </span>
                       </div>
                     )}
 
-                    <div className="row-gap-sm" style={{ flexWrap: "nowrap" }}>
-                      <button
-                        type="button"
-                        className="btn btn-tertiary btn-sm"
-                        aria-expanded={isExpanded}
-                        onClick={() => setExpandedId(isExpanded ? "" : item.id)}
-                      >
-                        <span className="material-symbols-outlined icon-sm" aria-hidden="true">
-                          {isExpanded ? "expand_less" : "expand_more"}
+                    {/* Handover Verification Checklist */}
+                    <form
+                      onSubmit={(e) => handleConfirmDelivery(e, item.id)}
+                      className="sub-box"
+                      style={{ gap: "10px" }}
+                    >
+                      <div className="row-gap-sm">
+                        <span
+                          className="material-symbols-outlined icon-sm text-primary-dark"
+                          aria-hidden="true"
+                        >
+                          pin
                         </span>
-                        <span>{isExpanded ? "Hide" : "Details"}</span>
-                      </button>
+                        <span className="t-label-md">
+                          Ask the shelter for the 6-digit handover code
+                        </span>
+                      </div>
 
-                      <button
-                        type="button"
-                        className="btn btn-primary"
-                        style={{ flex: 1 }}
-                        onClick={() => handleDeliver(item.id)}
-                        disabled={busyId === item.id}
-                      >
-                        <span className="material-symbols-outlined" aria-hidden="true">
-                          check_circle
-                        </span>
-                        <span>{busyId === item.id ? "Updating..." : "Mark delivered"}</span>
-                      </button>
-                    </div>
+                      <div className="field">
+                        <label htmlFor={`otp-${item.id}`} className="sr-only">
+                          6-digit handover code
+                        </label>
+                        <input
+                          id={`otp-${item.id}`}
+                          type="text"
+                          inputMode="numeric"
+                          autoComplete="one-time-code"
+                          maxLength={6}
+                          placeholder="000000"
+                          className="input-control t-stat-md tabular-nums"
+                          style={{ textAlign: "center", letterSpacing: "0.35em" }}
+                          value={codeVal}
+                          onChange={(e) => {
+                            const digits = e.target.value.replace(/\D+/g, "").slice(0, 6);
+                            setCodeInputs((prev) => ({ ...prev, [item.id]: digits }));
+                          }}
+                          disabled={busyId === item.id}
+                        />
+                      </div>
+
+                      {cardErr && (
+                        <div className="banner-inline error" role="alert">
+                          <span>{cardErr}</span>
+                        </div>
+                      )}
+
+                      <div className="row-gap-sm" style={{ flexWrap: "nowrap" }}>
+                        <button
+                          type="button"
+                          className="btn btn-tertiary btn-sm"
+                          aria-expanded={isExpanded}
+                          onClick={() => setExpandedId(isExpanded ? "" : item.id)}
+                        >
+                          <span className="material-symbols-outlined icon-sm" aria-hidden="true">
+                            {isExpanded ? "expand_less" : "expand_more"}
+                          </span>
+                          <span>{isExpanded ? "Hide" : "Details"}</span>
+                        </button>
+
+                        <button
+                          type="submit"
+                          className="btn btn-primary"
+                          style={{ flex: 1 }}
+                          disabled={busyId === item.id}
+                        >
+                          <span className="material-symbols-outlined" aria-hidden="true">
+                            verified
+                          </span>
+                          <span>{busyId === item.id ? "Verifying..." : "Confirm delivery"}</span>
+                        </button>
+                      </div>
+                    </form>
                   </article>
                 );
               })}
@@ -325,14 +416,14 @@ export default function PickupsView({
                         {item.quantity === 1 ? "" : "s"}
                       </h2>
                       <span className="t-body-md text-muted">
-                        {formatShortTime(item.deliveryConfirmedAt || item.lastUpdated)}
+                        {formatShortTime(item.deliveredAt || item.deliveryConfirmedAt || item.lastUpdated)}
                       </span>
                     </div>
                     <span
                       role="status"
                       className={`badge ${isConfirmed ? "badge-received" : "badge-delivered"}`}
                     >
-                      {isConfirmed ? "Received" : "Delivered"}
+                      {isConfirmed ? "Delivered & confirmed" : "Delivered"}
                     </span>
                   </div>
                   <p className="t-body-md text-muted">

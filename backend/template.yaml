@@ -18,6 +18,10 @@ Parameters:
       - local
       - cognito
     Description: Authentication provider ('local' for local dev only; 'cognito' for AWS production).
+  HandoverSecret:
+    Type: String
+    NoEcho: true
+    Description: Server HMAC secret for one-time handover codes (never commit).
 
 Conditions:
   IsLocalMode: !Equals [!Ref AuthMode, "local"]
@@ -38,6 +42,7 @@ Globals:
         CORS_ALLOW_ORIGIN: !Ref CorsAllowOrigin
         AUTH_MODE: !Ref AuthMode
         LOCAL_JWT_SECRET: !If [IsLocalMode, "", !Ref "AWS::NoValue"]
+        HANDOVER_SECRET: !Ref HandoverSecret
 
 Resources:
   BundlesTable:
@@ -269,6 +274,8 @@ Resources:
             TableName: !Ref UsersTable
         - DynamoDBReadPolicy:
             TableName: !Ref BundlesTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref RequestsTable
       Events:
         Api:
           Type: HttpApi
@@ -451,6 +458,25 @@ Resources:
           Properties:
             ApiId: !Ref BlanketRunApi
             Path: /bundles/{id}/deliver
+            Method: POST
+
+  GenerateHandoverCodeFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: claims.generate_handover_code
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref UsersTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref BundlesTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref RequestsTable
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunApi
+            Path: /bundles/{id}/handover-code
             Method: POST
 
   ConfirmReceiptFunction:

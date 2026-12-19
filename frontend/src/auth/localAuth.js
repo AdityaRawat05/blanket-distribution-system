@@ -101,6 +101,10 @@ export async function confirmSignup() {
   return { confirmed: true };
 }
 
+export async function resendConfirmationCode() {
+  return { resent: true };
+}
+
 export async function resetPassword() {
   throw new Error("Password reset is not enabled in local development mode.");
 }

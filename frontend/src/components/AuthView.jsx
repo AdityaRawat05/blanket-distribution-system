@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { useAuth } from "../auth/AuthContext";
 
 export default function AuthView({ initialMode = "login", onAuthSuccess }) {
-  const { login, signup, confirmSignup, authMode } = useAuth();
+  const { login, signup, confirmSignup, resendConfirmationCode, authMode } = useAuth();
   const [mode, setMode] = useState(initialMode); // "login" | "signup" | "confirm"
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
@@ -30,7 +30,12 @@ export default function AuthView({ initialMode = "login", onAuthSuccess }) {
       const user = await login({ email: email.trim(), password });
       onAuthSuccess(user);
     } catch (err) {
-      setErrorMsg(err.message || "Email or password is wrong.");
+      if (err?.code === "UserNotConfirmedException") {
+        setMode("confirm");
+        setInfoMsg("Please verify your email with the 6-digit code sent to your inbox.");
+      } else {
+        setErrorMsg(err.message || "Email or password is wrong.");
+      }
     } finally {
       setSubmitting(false);
     }
@@ -72,6 +77,20 @@ export default function AuthView({ initialMode = "login", onAuthSuccess }) {
       setInfoMsg("Email verified! Please log in with your password.");
     } catch (err) {
       setErrorMsg(err.message || "Verification failed.");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleResend() {
+    setErrorMsg("");
+    setInfoMsg("");
+    setSubmitting(true);
+    try {
+      await resendConfirmationCode({ email: email.trim() });
+      setInfoMsg("A new verification code was sent to your email.");
+    } catch (err) {
+      setErrorMsg(err.message || "Could not resend verification code.");
     } finally {
       setSubmitting(false);
     }
@@ -359,6 +378,27 @@ export default function AuthView({ initialMode = "login", onAuthSuccess }) {
             <button type="submit" className="btn btn-primary btn-full" disabled={submitting}>
               {submitting ? "Verifying..." : "Verify email"}
             </button>
+            <div className="row-between">
+              <button
+                type="button"
+                className="link-btn"
+                onClick={handleResend}
+                disabled={submitting}
+              >
+                Resend code
+              </button>
+              <button
+                type="button"
+                className="link-btn"
+                onClick={() => {
+                  setErrorMsg("");
+                  setMode("login");
+                }}
+                disabled={submitting}
+              >
+                Back to Log in
+              </button>
+            </div>
           </form>
         )}
 

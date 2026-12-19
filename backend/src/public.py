@@ -33,7 +33,7 @@ def get_activity(event, context):
                     entry["availableJackets"] += qty
             elif status == "claimed":
                 claimed_units += qty
-            elif status == "delivered":
+            elif status == "delivered" and b.get("deliveryConfirmedAt"):
                 delivered_units += qty
                 if b.get("assignedRequestId"):
                     served_request_ids.add(b["assignedRequestId"])

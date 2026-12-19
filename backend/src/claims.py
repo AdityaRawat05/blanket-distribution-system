@@ -1,23 +1,66 @@
-"""Lambda handlers for atomic bundle claims, delivery confirmation, and shelter receipt."""
+"""Lambda handlers for atomic claims, OTP handover verification, and receipt confirmation."""
 
+from datetime import timedelta
+import hashlib
+import hmac
+import math
+import os
+import re
+import secrets
 import uuid
 from botocore.exceptions import ClientError
 
 from auth.auth_middleware import require_approved_user
-from auth.permissions import ROLE_ADMIN, ROLE_SHELTER, ROLE_VOLUNTEER, is_admin
+from auth.permissions import (
+    ROLE_ADMIN,
+    ROLE_SHELTER,
+    ROLE_VOLUNTEER,
+    is_admin,
+    trim_bundle_for_viewer,
+)
 from common import (
+    HANDOVER_COOLDOWN_SECONDS,
+    HANDOVER_TTL_SECONDS,
+    MAX_HANDOVER_ATTEMPTS,
     error_response,
     get_bundles_table,
     get_dynamodb_client,
     get_path_param,
     get_requests_table,
     is_conditional_check_failed,
+    iso_after_seconds,
+    iso_ago_seconds,
     json_response,
     now_iso,
+    now_utc,
+    parse_iso_utc,
     parse_json_body,
     parse_whole_int,
     require_non_empty_str,
 )
+
+
+def _get_handover_secret() -> bytes:
+    secret = os.environ.get("HANDOVER_SECRET", "").strip()
+    if not secret:
+        raise RuntimeError("HANDOVER_SECRET must be configured.")
+    return secret.encode("utf-8")
+
+
+def _compute_handover_hmac(bundle_id: str, code: str) -> str:
+    """Compute HMAC-SHA256 keyed with HANDOVER_SECRET over `bundleId:code`."""
+    message = f"{bundle_id}:{code}".encode("utf-8")
+    return hmac.new(_get_handover_secret(), message, hashlib.sha256).hexdigest()
+
+
+def _cooldown_seconds_left(bundle: dict) -> int:
+    """Return remaining cooldown seconds (>= 1) before a new code can be issued."""
+    issued_dt = parse_iso_utc(bundle.get("handoverCodeIssuedAt", ""))
+    if not issued_dt:
+        return 0
+    unlock_at = issued_dt + timedelta(seconds=HANDOVER_COOLDOWN_SECONDS)
+    delta = (unlock_at - now_utc()).total_seconds()
+    return max(0, math.ceil(delta))
 
 
 def _format_conflict_reason(bundle: dict | None, request: dict | None, claim_qty: int) -> str:
@@ -204,10 +247,17 @@ def _build_request_tx_item(
     }
 
 
-def execute_atomic_claim(bundle_id: str, volunteer_id: str, request_id: str, claim_qty: int) -> dict:
+def execute_atomic_claim(
+    bundle_id: str,
+    volunteer_id: str,
+    request_id: str,
+    claim_qty: int,
+    caller_identity: dict | None = None,
+) -> dict:
     """Run the atomic DynamoDB claim transaction (shared by volunteer claims and admin allocation)."""
     bundles_table = get_bundles_table()
     requests_table = get_requests_table()
+    viewer = caller_identity or {"userId": volunteer_id, "role": ROLE_VOLUNTEER}
 
     try:
         bundle = bundles_table.get_item(Key={"id": bundle_id}).get("Item")
@@ -242,7 +292,7 @@ def execute_atomic_claim(bundle_id: str, volunteer_id: str, request_id: str, cla
             200,
             {
                 "message": f"Claimed {claim_qty} {bundle['itemType']}(s) for {request['shelterName']}.",
-                "claimedBundle": claimed_bundle,
+                "claimedBundle": trim_bundle_for_viewer(claimed_bundle, viewer),
                 "updatedRequest": updated_request,
             },
         )
@@ -283,63 +333,17 @@ def claim_bundle(event, context):
     if err:
         return err
 
-    # Always take volunteerId from verified identity, never from the request body.
-    return execute_atomic_claim(bundle_id, identity["userId"], request_id, claim_qty)
+    return execute_atomic_claim(
+        bundle_id,
+        identity["userId"],
+        request_id,
+        claim_qty,
+        caller_identity=identity,
+    )
 
 
-def deliver_bundle(event, context):
-    """Mark a claimed bundle delivered with atomic DynamoDB ownership check."""
-    identity, _, err = require_approved_user(event, (ROLE_VOLUNTEER, ROLE_ADMIN))
-    if err:
-        return err
-
-    bundle_id = get_path_param(event, "id")
-    if not bundle_id:
-        return error_response(400, "Bundle ID is required.")
-
-    table = get_bundles_table()
-    cond_expr = "attribute_exists(id) AND #s = :claimed"
-    expr_values = {
-        ":delivered": "delivered",
-        ":claimed": "claimed",
-        ":ts": now_iso(),
-    }
-    if not is_admin(identity):
-        cond_expr += " AND volunteerId = :vid"
-        expr_values[":vid"] = identity["userId"]
-
-    try:
-        res = table.update_item(
-            Key={"id": bundle_id},
-            UpdateExpression="SET #s = :delivered, lastUpdated = :ts",
-            ConditionExpression=cond_expr,
-            ExpressionAttributeNames={"#s": "status"},
-            ExpressionAttributeValues=expr_values,
-            ReturnValues="ALL_NEW",
-        )
-        return json_response(
-            200,
-            {
-                "message": "Bundle marked as delivered.",
-                "bundle": res["Attributes"],
-            },
-        )
-    except ClientError as exc:
-        if is_conditional_check_failed(exc):
-            existing = table.get_item(Key={"id": bundle_id}).get("Item")
-            if not existing:
-                return error_response(404, "Bundle not found.")
-            if not is_admin(identity) and existing.get("volunteerId") != identity["userId"]:
-                return error_response(403, "You can only mark your own claimed pickups delivered.")
-            if existing.get("status") == "delivered":
-                return error_response(409, "This bundle has already been marked delivered.")
-            return error_response(409, "Only a claimed bundle can be marked delivered.")
-        print(f"deliver_bundle error: {exc}")
-        return error_response(500, "Could not mark bundle delivered. Please try again.")
-
-
-def confirm_receipt(event, context):
-    """Confirm shelter receipt atomically (only delivered, unconfirmed, and owned by shelter)."""
+def generate_handover_code(event, context):
+    """Owning shelter (or admin) generates a 6-digit one-time handover code (10 min TTL)."""
     identity, _, err = require_approved_user(event, (ROLE_SHELTER, ROLE_ADMIN))
     if err:
         return err
@@ -350,25 +354,357 @@ def confirm_receipt(event, context):
 
     bundles_table = get_bundles_table()
     requests_table = get_requests_table()
+    admin_caller = is_admin(identity)
 
     bundle = bundles_table.get_item(Key={"id": bundle_id}).get("Item")
     if not bundle:
-        return error_response(404, "Bundle not found.")
+        if admin_caller:
+            return error_response(404, "Bundle not found.")
+        return error_response(403, "You do not have access to this bundle.")
+
+    req_id = bundle.get("assignedRequestId")
+    req = requests_table.get_item(Key={"id": req_id}).get("Item") if req_id else None
+
+    if not admin_caller:
+        if not req or req.get("shelterUserId") != identity["userId"]:
+            return error_response(403, "You do not have access to this bundle.")
+
+    if bundle.get("status") != "claimed":
+        return error_response(409, "Handover codes can only be generated for claimed bundles.")
+
+    if not req_id:
+        return error_response(409, "This bundle is not assigned to a shelter request.")
+
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    code_hash = _compute_handover_hmac(bundle_id, code)
+    now_ts = now_iso()
+    expires_at = iso_after_seconds(HANDOVER_TTL_SECONDS)
+    cooldown_cutoff = iso_ago_seconds(HANDOVER_COOLDOWN_SECONDS)
+
+    try:
+        bundles_table.update_item(
+            Key={"id": bundle_id},
+            UpdateExpression=(
+                "SET handoverCodeHash = :h, handoverCodeExpiresAt = :exp, "
+                "handoverCodeIssuedAt = :now, handoverAttempts = :zero, lastUpdated = :now"
+            ),
+            ConditionExpression=(
+                "attribute_exists(id) AND #s = :claimed AND assignedRequestId = :rid "
+                "AND (attribute_not_exists(handoverCodeIssuedAt) OR handoverCodeIssuedAt <= :cutoff)"
+            ),
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues={
+                ":h": code_hash,
+                ":exp": expires_at,
+                ":now": now_ts,
+                ":zero": 0,
+                ":claimed": "claimed",
+                ":rid": req_id,
+                ":cutoff": cooldown_cutoff,
+            },
+        )
+        # Plain code is returned ONCE here, never stored or logged.
+        return json_response(
+            200,
+            {
+                "code": code,
+                "expiresAt": expires_at,
+                "expiresInSeconds": HANDOVER_TTL_SECONDS,
+            },
+        )
+    except ClientError as exc:
+        if is_conditional_check_failed(exc):
+            latest = bundles_table.get_item(Key={"id": bundle_id}).get("Item")
+            if not latest:
+                return error_response(404 if admin_caller else 403, "Bundle not found." if admin_caller else "You do not have access to this bundle.")
+            if latest.get("status") != "claimed":
+                return error_response(409, "Handover codes can only be generated for claimed bundles.")
+            wait_seconds = _cooldown_seconds_left(latest)
+            if wait_seconds > 0:
+                return error_response(
+                    429,
+                    f"Please wait {wait_seconds} seconds before generating a new code.",
+                    {"retryAfterSeconds": wait_seconds},
+                )
+            return error_response(409, "Could not generate a new code right now. Please try again.")
+        print(f"generate_handover_code error: {exc}")
+        return error_response(500, "Could not generate handover code. Please try again.")
+
+
+def _classify_deliver_race(bundle: dict | None, identity: dict) -> dict:
+    """Re-read bundle after ConditionalCheckFailedException and return an exact status/message."""
+    if not bundle or (not is_admin(identity) and bundle.get("volunteerId") != identity["userId"]):
+        return error_response(403, "You do not have access to this bundle.")
+
+    status = bundle.get("status")
+    if status == "delivered":
+        return error_response(409, "This bundle has already been marked delivered.")
+    if status != "claimed":
+        return error_response(409, "Only a claimed bundle can be marked delivered.")
+
+    if not bundle.get("handoverCodeHash") or not bundle.get("handoverCodeExpiresAt"):
+        return error_response(409, "Ask the shelter to show you the handover code.")
+
+    attempts = int(bundle.get("handoverAttempts", 0) or 0)
+    if attempts >= MAX_HANDOVER_ATTEMPTS:
+        return error_response(
+            429,
+            "Too many wrong tries. Ask the shelter to generate a new code.",
+            {"attemptsRemaining": 0},
+        )
+
+    if bundle["handoverCodeExpiresAt"] <= now_iso():
+        return error_response(409, "That code has expired. Ask the shelter for a new one.")
+
+    return error_response(409, "Handover state changed while submitting. Please try again.")
+
+
+def _admin_override_deliver(table, bundle_id: str, identity: dict, data: dict) -> dict:
+    """Admin-only delivery override with required audit reason and claimed condition."""
+    reason, err = require_non_empty_str(
+        data, "adminOverrideReason", "Reason for admin override"
+    )
+    if err:
+        return err
+
+    ts = now_iso()
+    try:
+        res = table.update_item(
+            Key={"id": bundle_id},
+            UpdateExpression=(
+                "SET #s = :delivered, deliveredAt = :ts, deliveryConfirmedAt = :ts, "
+                "adminOverrideReason = :reason, adminOverrideBy = :adminId, lastUpdated = :ts "
+                "REMOVE handoverCodeHash, handoverCodeExpiresAt, handoverAttempts, handoverCodeIssuedAt"
+            ),
+            ConditionExpression="attribute_exists(id) AND #s = :claimed",
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues={
+                ":delivered": "delivered",
+                ":claimed": "claimed",
+                ":ts": ts,
+                ":reason": reason,
+                ":adminId": identity["userId"],
+            },
+            ReturnValues="ALL_NEW",
+        )
+        return json_response(
+            200,
+            {
+                "message": "Delivery completed via admin override.",
+                "bundle": trim_bundle_for_viewer(res["Attributes"], identity),
+            },
+        )
+    except ClientError as exc:
+        if is_conditional_check_failed(exc):
+            existing = table.get_item(Key={"id": bundle_id}).get("Item")
+            if not existing:
+                return error_response(404, "Bundle not found.")
+            if existing.get("status") == "delivered":
+                return error_response(409, "This bundle has already been marked delivered.")
+            return error_response(409, "Only a claimed bundle can be marked delivered.")
+        print(f"admin_override_deliver error: {exc}")
+        return error_response(500, "Could not complete admin override. Please try again.")
+
+
+def deliver_bundle(event, context):
+    """Complete delivery via shelter's 6-digit OTP (or admin override with reason)."""
+    identity, _, err = require_approved_user(event, (ROLE_VOLUNTEER, ROLE_ADMIN))
+    if err:
+        return err
+
+    bundle_id = get_path_param(event, "id")
+    if not bundle_id:
+        return error_response(400, "Bundle ID is required.")
+
+    data, err = parse_json_body(event)
+    if err:
+        return err
+
+    table = get_bundles_table()
+
+    if is_admin(identity):
+        return _admin_override_deliver(table, bundle_id, identity, data)
+
+    # Volunteer path: requires a 6-digit code; ignores any identity or override fields.
+    raw_code = data.get("code")
+    clean_code = re.sub(r"\s+", "", raw_code) if isinstance(raw_code, str) else ""
+    if not re.fullmatch(r"\d{6}", clean_code):
+        return error_response(400, "Please enter the 6-digit handover code from the shelter.")
+
+    bundle = table.get_item(Key={"id": bundle_id}).get("Item")
+    if not bundle or bundle.get("volunteerId") != identity["userId"]:
+        return error_response(403, "You do not have access to this bundle.")
+
+    status = bundle.get("status")
+    if status == "delivered":
+        return error_response(409, "This bundle has already been marked delivered.")
+    if status != "claimed":
+        return error_response(409, "Only a claimed bundle can be marked delivered.")
+
+    stored_hash = bundle.get("handoverCodeHash")
+    expires_at = bundle.get("handoverCodeExpiresAt")
+    if not stored_hash or not expires_at:
+        return error_response(409, "Ask the shelter to show you the handover code.")
+
+    attempts = int(bundle.get("handoverAttempts", 0) or 0)
+    if attempts >= MAX_HANDOVER_ATTEMPTS:
+        return error_response(
+            429,
+            "Too many wrong tries. Ask the shelter to generate a new code.",
+            {"attemptsRemaining": 0},
+        )
+
+    now_ts = now_iso()
+    if expires_at <= now_ts:
+        # Clean up expired code fields best-effort without overwriting newer codes.
+        try:
+            table.update_item(
+                Key={"id": bundle_id},
+                UpdateExpression=(
+                    "SET lastUpdated = :ts "
+                    "REMOVE handoverCodeHash, handoverCodeExpiresAt, handoverAttempts, handoverCodeIssuedAt"
+                ),
+                ConditionExpression="#s = :claimed AND handoverCodeExpiresAt = :exp",
+                ExpressionAttributeNames={"#s": "status"},
+                ExpressionAttributeValues={
+                    ":claimed": "claimed",
+                    ":exp": expires_at,
+                    ":ts": now_ts,
+                },
+            )
+        except ClientError:
+            pass
+        return error_response(409, "That code has expired. Ask the shelter for a new one.")
+
+    candidate_hash = _compute_handover_hmac(bundle_id, clean_code)
+    if not hmac.compare_digest(stored_hash, candidate_hash):
+        try:
+            res = table.update_item(
+                Key={"id": bundle_id},
+                UpdateExpression="SET handoverAttempts = handoverAttempts + :one, lastUpdated = :ts",
+                ConditionExpression=(
+                    "attribute_exists(id) AND #s = :claimed AND volunteerId = :vid "
+                    "AND handoverCodeHash = :expectedHash AND handoverCodeExpiresAt > :now "
+                    "AND handoverAttempts < :maxAttempts"
+                ),
+                ExpressionAttributeNames={"#s": "status"},
+                ExpressionAttributeValues={
+                    ":one": 1,
+                    ":ts": now_ts,
+                    ":claimed": "claimed",
+                    ":vid": identity["userId"],
+                    ":expectedHash": stored_hash,
+                    ":now": now_ts,
+                    ":maxAttempts": MAX_HANDOVER_ATTEMPTS,
+                },
+                ReturnValues="ALL_NEW",
+            )
+            updated_attempts = int(res["Attributes"].get("handoverAttempts", 0))
+            left = max(0, MAX_HANDOVER_ATTEMPTS - updated_attempts)
+            if left == 0:
+                return error_response(
+                    429,
+                    "Too many wrong tries. Ask the shelter to generate a new code.",
+                    {"attemptsRemaining": 0},
+                )
+            noun = "try" if left == 1 else "tries"
+            return error_response(
+                400,
+                f"That code is not right. {left} {noun} left.",
+                {"attemptsRemaining": left},
+            )
+        except ClientError as exc:
+            if is_conditional_check_failed(exc):
+                latest = table.get_item(Key={"id": bundle_id}).get("Item")
+                return _classify_deliver_race(latest, identity)
+            print(f"deliver_bundle attempt increment error: {exc}")
+            return error_response(500, "Could not verify code. Please try again.")
+
+    # Correct code: atomically complete delivery and receipt confirmation in one write.
+    try:
+        res = table.update_item(
+            Key={"id": bundle_id},
+            UpdateExpression=(
+                "SET #s = :delivered, deliveredAt = :ts, deliveryConfirmedAt = :ts, lastUpdated = :ts "
+                "REMOVE handoverCodeHash, handoverCodeExpiresAt, handoverAttempts, handoverCodeIssuedAt"
+            ),
+            ConditionExpression=(
+                "attribute_exists(id) AND #s = :claimed AND volunteerId = :vid "
+                "AND handoverCodeHash = :expectedHash AND handoverCodeExpiresAt = :expectedExp "
+                "AND handoverCodeExpiresAt > :now AND handoverAttempts < :maxAttempts"
+            ),
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues={
+                ":delivered": "delivered",
+                ":claimed": "claimed",
+                ":vid": identity["userId"],
+                ":expectedHash": stored_hash,
+                ":expectedExp": expires_at,
+                ":now": now_ts,
+                ":ts": now_ts,
+                ":maxAttempts": MAX_HANDOVER_ATTEMPTS,
+            },
+            ReturnValues="ALL_NEW",
+        )
+        return json_response(
+            200,
+            {
+                "message": "Delivery complete. Thank you!",
+                "bundle": trim_bundle_for_viewer(res["Attributes"], identity),
+            },
+        )
+    except ClientError as exc:
+        if is_conditional_check_failed(exc):
+            latest = table.get_item(Key={"id": bundle_id}).get("Item")
+            return _classify_deliver_race(latest, identity)
+        print(f"deliver_bundle completion error: {exc}")
+        return error_response(500, "Could not complete delivery. Please try again.")
+
+
+def confirm_receipt(event, context):
+    """Confirm shelter receipt atomically (backward compatible; idempotent if already confirmed)."""
+    identity, _, err = require_approved_user(event, (ROLE_SHELTER, ROLE_ADMIN))
+    if err:
+        return err
+
+    bundle_id = get_path_param(event, "id")
+    if not bundle_id:
+        return error_response(400, "Bundle ID is required.")
+
+    bundles_table = get_bundles_table()
+    requests_table = get_requests_table()
+    admin_caller = is_admin(identity)
+
+    bundle = bundles_table.get_item(Key={"id": bundle_id}).get("Item")
+    if not bundle:
+        if admin_caller:
+            return error_response(404, "Bundle not found.")
+        return error_response(403, "You do not have access to this bundle.")
 
     req_id = bundle.get("assignedRequestId")
     if not req_id:
         return error_response(409, "This bundle is not assigned to a shelter request.")
 
+    req = requests_table.get_item(Key={"id": req_id}).get("Item")
+    if not admin_caller and (not req or req.get("shelterUserId") != identity["userId"]):
+        return error_response(403, "You do not have access to this bundle.")
+
     if bundle.get("status") != "delivered":
         return error_response(409, "Only delivered bundles can have receipt confirmed.")
 
     if bundle.get("deliveryConfirmedAt"):
-        return error_response(409, "Receipt has already been confirmed.")
+        return json_response(
+            200,
+            {
+                "message": "Delivery receipt already confirmed.",
+                "bundle": trim_bundle_for_viewer(bundle, identity, {req_id}),
+            },
+        )
 
     ts = now_iso()
     req_condition = "attribute_exists(id)"
     req_values = {}
-    if not is_admin(identity):
+    if not admin_caller:
         req_condition += " AND shelterUserId = :uid"
         req_values[":uid"] = {"S": identity["userId"]}
 
@@ -409,7 +745,7 @@ def confirm_receipt(event, context):
             200,
             {
                 "message": "Delivery receipt confirmed.",
-                "bundle": updated,
+                "bundle": trim_bundle_for_viewer(updated, identity, {req_id}),
             },
         )
     except ClientError as exc:
@@ -417,11 +753,17 @@ def confirm_receipt(event, context):
             latest_bundle = bundles_table.get_item(Key={"id": bundle_id}).get("Item")
             latest_req = requests_table.get_item(Key={"id": req_id}).get("Item")
             if not latest_req or (
-                not is_admin(identity) and latest_req.get("shelterUserId") != identity["userId"]
+                not admin_caller and latest_req.get("shelterUserId") != identity["userId"]
             ):
-                return error_response(403, "You can only confirm deliveries to your own shelter.")
+                return error_response(403, "You do not have access to this bundle.")
             if latest_bundle and latest_bundle.get("deliveryConfirmedAt"):
-                return error_response(409, "Receipt has already been confirmed.")
+                return json_response(
+                    200,
+                    {
+                        "message": "Delivery receipt already confirmed.",
+                        "bundle": trim_bundle_for_viewer(latest_bundle, identity, {req_id}),
+                    },
+                )
             return error_response(409, "Could not confirm delivery receipt. Please refresh.")
         print(f"confirm_receipt error: {exc}")
         return error_response(500, "Could not confirm receipt. Please try again.")

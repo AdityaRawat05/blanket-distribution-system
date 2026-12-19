@@ -1,6 +1,6 @@
-"""Shared DynamoDB, HTTP response, and validation helpers for Blanket Run."""
+"""Shared DynamoDB, HTTP response, time, and validation helpers for Blanket Run."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import json
 import os
@@ -9,6 +9,10 @@ import boto3
 from botocore.exceptions import ClientError
 
 VALID_ITEM_TYPES = ("blanket", "jacket")
+HANDOVER_TTL_SECONDS = 10 * 60
+HANDOVER_COOLDOWN_SECONDS = 30
+MAX_HANDOVER_ATTEMPTS = 5
+
 PUBLIC_USER_FIELDS = (
     "userId",
     "name",
@@ -75,9 +79,37 @@ def get_users_table():
     return get_dynamodb_resource().Table(os.environ["USERS_TABLE"])
 
 
+def now_utc() -> datetime:
+    """Return current UTC datetime truncated to whole seconds."""
+    return datetime.now(timezone.utc).replace(microsecond=0)
+
+
 def now_iso() -> str:
-    """Return current UTC timestamp in ISO-8601 format."""
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    """Return current UTC timestamp in fixed-width ISO-8601 format."""
+    return now_utc().isoformat()
+
+
+def iso_after_seconds(seconds: int) -> str:
+    """Return UTC ISO-8601 timestamp `seconds` in the future."""
+    return (now_utc() + timedelta(seconds=seconds)).isoformat()
+
+
+def iso_ago_seconds(seconds: int) -> str:
+    """Return UTC ISO-8601 timestamp `seconds` in the past."""
+    return (now_utc() - timedelta(seconds=seconds)).isoformat()
+
+
+def parse_iso_utc(value: str) -> datetime | None:
+    """Parse an ISO-8601 UTC string into an aware datetime."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
 
 
 def sanitize_user(user: dict) -> dict:

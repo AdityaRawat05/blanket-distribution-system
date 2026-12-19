@@ -95,9 +95,16 @@ export function claimBundle(bundleId, payload) {
   });
 }
 
-export function deliverBundle(bundleId) {
+export function generateHandoverCode(bundleId) {
+  return request(`/bundles/${encodeURIComponent(bundleId)}/handover-code`, {
+    method: "POST",
+  });
+}
+
+export function deliverBundle(bundleId, payload) {
   return request(`/bundles/${encodeURIComponent(bundleId)}/deliver`, {
     method: "POST",
+    body: JSON.stringify(payload || {}),
   });
 }
 

@@ -297,6 +297,8 @@ export default function DonorView({ requestsById, onRefreshBoard, onBanner }) {
                 {shelter && (
                   <p className="t-body-md text-muted">
                     Destination: <strong>{shelter.shelterName}</strong>
+                    {item.deliveryConfirmedAt &&
+                      ` · Delivered and confirmed (${new Date(item.deliveryConfirmedAt).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })})`}
                   </p>
                 )}
               </article>

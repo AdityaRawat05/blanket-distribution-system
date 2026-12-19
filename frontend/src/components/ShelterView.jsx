@@ -1,11 +1,32 @@
-import { useCallback, useEffect, useState } from "react";
-import { addRequest, confirmReceipt, fetchDeliveries, updateRequest } from "../api";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  addRequest,
+  confirmReceipt,
+  fetchDeliveries,
+  generateHandoverCode,
+  updateRequest,
+} from "../api";
 import { useAuth } from "../auth/AuthContext";
 
 function getIncomingBadge(item) {
   if (item.deliveryConfirmedAt) return { cls: "badge-received", text: "Received" };
   if (item.status === "delivered") return { cls: "badge-delivered", text: "Delivered" };
   return { cls: "badge-claimed", text: "In transit" };
+}
+
+function formatCountdown(expiresAt, nowMs) {
+  const expMs = Date.parse(expiresAt);
+  if (Number.isNaN(expMs)) return "";
+  const remaining = Math.max(0, Math.floor((expMs - nowMs) / 1000));
+  if (remaining === 0) return "Expired";
+  const mins = Math.floor(remaining / 60);
+  const secs = remaining % 60;
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
+function formatCodeDisplay(code) {
+  if (!code || code.length !== 6) return code;
+  return `${code.slice(0, 3)} ${code.slice(3)}`;
 }
 
 export default function ShelterView({ requests, requestsById, onRefreshBoard, onBanner }) {
@@ -22,27 +43,106 @@ export default function ShelterView({ requests, requestsById, onRefreshBoard, on
   const [deliveries, setDeliveries] = useState([]);
   const [loadingDeliveries, setLoadingDeliveries] = useState(true);
   const [confirmingId, setConfirmingId] = useState("");
+  // Keep generated handover codes strictly in React state (never localStorage).
+  const [activeCodes, setActiveCodes] = useState({});
+  const [codeBusyId, setCodeBusyId] = useState("");
+  const [codeErrors, setCodeErrors] = useState({});
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [errorMsg, setErrorMsg] = useState("");
+  const activeCodesRef = useRef({});
+  activeCodesRef.current = activeCodes;
 
   const visibleRequests = isAdmin
     ? requests
     : requests.filter((r) => r.shelterUserId === user?.userId);
 
-  const loadDeliveries = useCallback(async () => {
-    setLoadingDeliveries(true);
-    try {
-      const data = await fetchDeliveries();
-      setDeliveries(data.deliveries || []);
-    } catch (err) {
-      setErrorMsg(err.message || "Could not load incoming deliveries.");
-    } finally {
-      setLoadingDeliveries(false);
-    }
-  }, []);
+  const loadDeliveries = useCallback(
+    async ({ silent = false } = {}) => {
+      if (!silent) {
+        setLoadingDeliveries(true);
+      }
+      try {
+        const data = await fetchDeliveries();
+        const list = data.deliveries || [];
+        let verifiedNow = false;
+        const prevCodes = activeCodesRef.current;
+
+        for (const item of list) {
+          if (item.status !== "claimed" && prevCodes[item.id]) {
+            verifiedNow = true;
+          }
+        }
+
+        setDeliveries(list);
+        if (verifiedNow) {
+          setActiveCodes((prev) => {
+            const next = { ...prev };
+            for (const item of list) {
+              if (item.status !== "claimed" && next[item.id]) {
+                delete next[item.id];
+              }
+            }
+            return next;
+          });
+          onBanner("success", "Handover verified! Delivery confirmed.");
+          onRefreshBoard();
+        }
+      } catch (err) {
+        if (!silent) {
+          setErrorMsg(err.message || "Could not load incoming deliveries.");
+        }
+      } finally {
+        if (!silent) {
+          setLoadingDeliveries(false);
+        }
+      }
+    },
+    [onBanner, onRefreshBoard]
+  );
 
   useEffect(() => {
     loadDeliveries();
   }, [loadDeliveries]);
+
+  useEffect(() => {
+    if (Object.keys(activeCodes).length === 0) return undefined;
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [activeCodes]);
+
+  // Auto-refresh incoming deliveries so the shelter sees OTP verification automatically
+  // without needing to press Refresh (2s while a code is on screen, 5s while claimed).
+  const hasActiveCodeOpen = Object.keys(activeCodes).length > 0;
+  const hasClaimedIncoming = deliveries.some((d) => d.status === "claimed");
+
+  useEffect(() => {
+    if (!hasActiveCodeOpen && !hasClaimedIncoming) return undefined;
+    const intervalMs = hasActiveCodeOpen ? 2000 : 5000;
+    const pollId = setInterval(() => {
+      loadDeliveries({ silent: true });
+    }, intervalMs);
+    return () => clearInterval(pollId);
+  }, [hasActiveCodeOpen, hasClaimedIncoming, loadDeliveries]);
+
+  async function handleShowCode(bundleId) {
+    setCodeBusyId(bundleId);
+    setCodeErrors((prev) => ({ ...prev, [bundleId]: "" }));
+    try {
+      const res = await generateHandoverCode(bundleId);
+      setNowMs(Date.now());
+      setActiveCodes((prev) => ({
+        ...prev,
+        [bundleId]: { code: res.code, expiresAt: res.expiresAt },
+      }));
+    } catch (err) {
+      setCodeErrors((prev) => ({
+        ...prev,
+        [bundleId]: err.message || "Could not generate handover code.",
+      }));
+    } finally {
+      setCodeBusyId("");
+    }
+  }
 
   async function handleCreate(e) {
     e.preventDefault();
@@ -69,7 +169,10 @@ export default function ShelterView({ requests, requestsById, onRefreshBoard, on
   }
 
   async function handleUpdateNeed(req, overrideQty) {
-    const rawValue = overrideQty !== undefined ? overrideQty : (draftNeeds[req.id] ?? String(req.quantityNeeded));
+    const rawValue =
+      overrideQty !== undefined
+        ? overrideQty
+        : draftNeeds[req.id] ?? String(req.quantityNeeded);
     setErrorMsg("");
     setBusyId(req.id);
     try {
@@ -98,8 +201,8 @@ export default function ShelterView({ requests, requestsById, onRefreshBoard, on
     }
   }
 
-  const awaitingConfirmation = deliveries.filter(
-    (d) => d.status === "delivered" && !d.deliveryConfirmedAt
+  const awaitingIncoming = deliveries.filter(
+    (d) => d.status === "claimed" || (d.status === "delivered" && !d.deliveryConfirmedAt)
   ).length;
   const openCount = visibleRequests.filter((r) => r.status === "open").length;
 
@@ -109,13 +212,13 @@ export default function ShelterView({ requests, requestsById, onRefreshBoard, on
         <div>
           <h2 className="t-headline-md">Incoming deliveries ({deliveries.length})</h2>
           <p className="t-body-md text-muted">
-            {awaitingConfirmation} awaiting receipt confirmation
+            Show the 6-digit handover code to the volunteer when they arrive.
           </p>
         </div>
         <button
           type="button"
           className="btn btn-icon"
-          onClick={loadDeliveries}
+          onClick={() => loadDeliveries()}
           disabled={loadingDeliveries}
           aria-label="Refresh deliveries"
         >
@@ -139,9 +242,12 @@ export default function ShelterView({ requests, requestsById, onRefreshBoard, on
             const targetReq = item.assignedRequestId
               ? requestsById[item.assignedRequestId]
               : null;
-            const canConfirm = item.status === "delivered" && !item.deliveryConfirmedAt;
+            const canConfirmLegacy = item.status === "delivered" && !item.deliveryConfirmedAt;
             const badge = getIncomingBadge(item);
             const isBlanket = item.itemType === "blanket";
+            const generated = activeCodes[item.id];
+            const countdown = generated ? formatCountdown(generated.expiresAt, nowMs) : "";
+            const codeErr = codeErrors[item.id] || "";
 
             return (
               <article key={item.id} className="card">
@@ -159,10 +265,10 @@ export default function ShelterView({ requests, requestsById, onRefreshBoard, on
                       </h3>
                       <span className="t-body-md text-muted">
                         {item.deliveryConfirmedAt
-                          ? "Receipt confirmed"
+                          ? "Delivered & confirmed"
                           : item.status === "delivered"
                           ? "Delivered — awaiting confirmation"
-                          : "In transit by volunteer"}
+                          : "Claimed — volunteer en route"}
                       </span>
                     </div>
                   </div>
@@ -188,7 +294,60 @@ export default function ShelterView({ requests, requestsById, onRefreshBoard, on
                   )}
                 </div>
 
-                {canConfirm && (
+                {item.status === "claimed" && (
+                  <div className="stack-sm">
+                    {generated && (
+                      <div
+                        className="sub-box"
+                        style={{
+                          alignItems: "center",
+                          textAlign: "center",
+                          background: "var(--surface)",
+                          borderColor: "var(--primary)",
+                        }}
+                      >
+                        <span className="t-label-md text-muted">Handover code</span>
+                        <div
+                          className="t-stat-lg tabular-nums text-primary-dark"
+                          style={{ fontSize: "34px", letterSpacing: "0.14em" }}
+                        >
+                          {formatCodeDisplay(generated.code)}
+                        </div>
+                        <span className="t-body-md text-muted tabular-nums">
+                          {countdown === "Expired"
+                            ? "Code expired — tap New code"
+                            : `Valid for ${countdown} · waiting for volunteer`}
+                        </span>
+                      </div>
+                    )}
+
+                    {codeErr && (
+                      <div className="banner-inline warning" role="alert">
+                        <span>{codeErr}</span>
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      className={`btn ${generated ? "btn-tertiary" : "btn-primary"} btn-full`}
+                      onClick={() => handleShowCode(item.id)}
+                      disabled={codeBusyId === item.id}
+                    >
+                      <span className="material-symbols-outlined" aria-hidden="true">
+                        pin
+                      </span>
+                      <span>
+                        {codeBusyId === item.id
+                          ? "Generating..."
+                          : generated
+                          ? "New code"
+                          : "Show handover code"}
+                      </span>
+                    </button>
+                  </div>
+                )}
+
+                {canConfirmLegacy && (
                   <button
                     type="button"
                     className="btn btn-primary btn-full"
@@ -211,7 +370,6 @@ export default function ShelterView({ requests, requestsById, onRefreshBoard, on
 
   const needsPanel = (
     <section className="stack-col" aria-label="Shelter needs">
-      {/* Post New Need Form */}
       <form onSubmit={handleCreate} className="card stack-col">
         <div>
           <h2 className="t-headline-md">Post a new need</h2>
@@ -275,7 +433,6 @@ export default function ShelterView({ requests, requestsById, onRefreshBoard, on
         </button>
       </form>
 
-      {/* Existing Requests */}
       <div className="stack-col">
         <div className="row-between">
           <h2 className="t-headline-md">
@@ -358,9 +515,9 @@ export default function ShelterView({ requests, requestsById, onRefreshBoard, on
     <div className="stack-col">
       <div className="row-between">
         <div>
-          <h1 className="t-headline-lg">Shelter Needs &amp; Receipts</h1>
+          <h1 className="t-headline-lg">Shelter Needs &amp; Handovers</h1>
           <p className="t-body-md text-muted">
-            Confirm incoming deliveries or post new winter item requests.
+            Generate handover codes for arriving volunteers or update your shelter needs.
           </p>
         </div>
         <span className="badge badge-approved">Approved</span>
@@ -382,7 +539,7 @@ export default function ShelterView({ requests, requestsById, onRefreshBoard, on
             className={`tab-item ${mobileTab === "incoming" ? "active" : ""}`}
             onClick={() => setMobileTab("incoming")}
           >
-            Incoming ({awaitingConfirmation})
+            Incoming ({awaitingIncoming})
           </button>
           <button
             role="tab"
