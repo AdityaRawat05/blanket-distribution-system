@@ -99,17 +99,24 @@ def get_proof_bucket() -> str:
 
 
 def get_s3_client(public: bool = False):
-    """Return a boto3 S3 client (path-style + local endpoint only when endpoint env is non-empty)."""
+    """Return a boto3 S3 client.
+
+    - LocalStack (`S3_ENDPOINT` / `S3_PUBLIC_ENDPOINT` set): path-style on that endpoint.
+    - AWS production (empty endpoint): regional endpoint (`https://s3.<region>.amazonaws.com`)
+      with virtual-hosted addressing so presigned POST/GET URLs avoid global redirects.
+    """
+    region = get_region()
     env_var = "S3_PUBLIC_ENDPOINT" if public else "S3_ENDPOINT"
     endpoint = os.environ.get(env_var, "").strip()
-    kwargs = {"region_name": get_region()}
+    kwargs = {"region_name": region}
     if endpoint:
         kwargs["endpoint_url"] = endpoint
         kwargs["aws_access_key_id"] = os.environ.get("AWS_ACCESS_KEY_ID", "test")
         kwargs["aws_secret_access_key"] = os.environ.get("AWS_SECRET_ACCESS_KEY", "test")
         kwargs["config"] = Config(signature_version="s3v4", s3={"addressing_style": "path"})
     else:
-        kwargs["config"] = Config(signature_version="s3v4")
+        kwargs["endpoint_url"] = f"https://s3.{region}.amazonaws.com"
+        kwargs["config"] = Config(signature_version="s3v4", s3={"addressing_style": "virtual"})
     return boto3.client("s3", **kwargs)
 
 
