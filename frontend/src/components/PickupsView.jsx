@@ -1,5 +1,13 @@
-import { useCallback, useEffect, useState } from "react";
-import { deliverBundle, fetchPickups } from "../api";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  deliverBundle,
+  fetchPickups,
+  recordBundleProof,
+  requestProofUploadUrl,
+  uploadProofToS3,
+} from "../api";
+import { captureBrowserLocation, compressImageToJpeg } from "../utils/proofCapture";
+import ProofViewer from "./ProofViewer";
 
 function formatShortTime(iso) {
   if (!iso) return "";
@@ -25,8 +33,11 @@ export default function PickupsView({
   const [expandedId, setExpandedId] = useState("");
   const [codeInputs, setCodeInputs] = useState({});
   const [cardErrors, setCardErrors] = useState({});
+  const [proofPreviews, setProofPreviews] = useState({});
+  const [proofStatus, setProofStatus] = useState({});
   const [busyId, setBusyId] = useState("");
   const [errorMsg, setErrorMsg] = useState("");
+  const previewUrlsRef = useRef({});
 
   const loadPickups = useCallback(async ({ silent = false } = {}) => {
     if (!silent) {
@@ -50,6 +61,69 @@ export default function PickupsView({
   useEffect(() => {
     loadPickups();
   }, [loadPickups]);
+
+  useEffect(() => {
+    return () => {
+      Object.values(previewUrlsRef.current).forEach((url) => URL.revokeObjectURL(url));
+    };
+  }, []);
+
+  async function handlePhotoCapture(bundleId, file) {
+    if (!file) return;
+    setProofStatus((prev) => ({
+      ...prev,
+      [bundleId]: { busy: true, error: "", message: "Compressing photo & capturing location..." },
+    }));
+
+    try {
+      const [locationData, compressedBlob] = await Promise.all([
+        captureBrowserLocation(),
+        compressImageToJpeg(file),
+      ]);
+
+      const nextPreviewUrl = URL.createObjectURL(compressedBlob);
+      if (previewUrlsRef.current[bundleId]) {
+        URL.revokeObjectURL(previewUrlsRef.current[bundleId]);
+      }
+      previewUrlsRef.current[bundleId] = nextPreviewUrl;
+      setProofPreviews((prev) => ({ ...prev, [bundleId]: nextPreviewUrl }));
+
+      setProofStatus((prev) => ({
+        ...prev,
+        [bundleId]: { busy: true, error: "", message: "Uploading private proof photo..." },
+      }));
+
+      const uploadData = await requestProofUploadUrl(bundleId, "image/jpeg");
+      await uploadProofToS3(uploadData, compressedBlob);
+      const recorded = await recordBundleProof(bundleId, {
+        key: uploadData.key,
+        ...locationData,
+      });
+
+      if (recorded.bundle) {
+        setPickups((prev) => prev.map((p) => (p.id === bundleId ? recorded.bundle : p)));
+      }
+      const locMsg =
+        locationData.locationStatus === "provided"
+          ? "Photo saved with location"
+          : `Photo saved (location ${locationData.locationStatus} — flagged)`;
+      setProofStatus((prev) => ({
+        ...prev,
+        [bundleId]: { busy: false, error: "", message: locMsg },
+      }));
+    } catch (err) {
+      setProofStatus((prev) => ({
+        ...prev,
+        [bundleId]: {
+          busy: false,
+          error:
+            (err.message || "Photo upload failed.") +
+            " You can retry or still confirm delivery with the shelter code.",
+          message: "",
+        },
+      }));
+    }
+  }
 
   async function handleConfirmDelivery(e, bundleId) {
     e.preventDefault();
@@ -325,6 +399,85 @@ export default function PickupsView({
                       className="sub-box"
                       style={{ gap: "10px" }}
                     >
+                      {/* Step 1: Optional Proof Photo + Location */}
+                      <div className="sub-box" style={{ gap: "8px", background: "var(--surface)" }}>
+                        <div className="row-between">
+                          <div className="row-gap-sm">
+                            <span
+                              className="material-symbols-outlined icon-sm text-primary-dark"
+                              aria-hidden="true"
+                            >
+                              photo_camera
+                            </span>
+                            <span className="t-label-md">1. Take proof photo</span>
+                          </div>
+                          {item.hasProof && (
+                            <span className="badge badge-received">
+                              {item.proofLocationStatus === "provided"
+                                ? "Photo + GPS"
+                                : `Photo (${item.proofLocationStatus || "no GPS"})`}
+                            </span>
+                          )}
+                        </div>
+                        <span className="t-body-md text-muted">
+                          Photograph the items, not people. Location is captured with the photo.
+                        </span>
+
+                        {proofPreviews[item.id] && (
+                          <img
+                            src={proofPreviews[item.id]}
+                            alt="Selected handover proof"
+                            style={{
+                              width: "100%",
+                              maxHeight: "180px",
+                              objectFit: "cover",
+                              borderRadius: "8px",
+                              border: "1px solid var(--line)",
+                            }}
+                          />
+                        )}
+
+                        {proofStatus[item.id]?.message && !proofStatus[item.id]?.error && (
+                          <span className="t-label-md text-primary-dark">
+                            {proofStatus[item.id].message}
+                          </span>
+                        )}
+
+                        {proofStatus[item.id]?.error && (
+                          <div className="banner-inline warning" role="alert">
+                            <span>{proofStatus[item.id].error}</span>
+                          </div>
+                        )}
+
+                        <label
+                          className="btn btn-tertiary btn-full"
+                          style={{ cursor: proofStatus[item.id]?.busy ? "not-allowed" : "pointer" }}
+                        >
+                          <span className="material-symbols-outlined" aria-hidden="true">
+                            add_a_photo
+                          </span>
+                          <span>
+                            {proofStatus[item.id]?.busy
+                              ? "Saving proof..."
+                              : item.hasProof
+                              ? "Retake proof photo"
+                              : "Take proof photo"}
+                          </span>
+                          <input
+                            type="file"
+                            accept="image/*"
+                            capture="environment"
+                            className="sr-only"
+                            disabled={Boolean(proofStatus[item.id]?.busy) || busyId === item.id}
+                            onChange={(e) => {
+                              const picked = e.target.files?.[0];
+                              e.target.value = "";
+                              handlePhotoCapture(item.id, picked);
+                            }}
+                          />
+                        </label>
+                      </div>
+
                       <div className="row-gap-sm">
                         <span
                           className="material-symbols-outlined icon-sm text-primary-dark"
@@ -333,7 +486,7 @@ export default function PickupsView({
                           pin
                         </span>
                         <span className="t-label-md">
-                          Ask the shelter for the 6-digit handover code
+                          2. Ask the shelter for the 6-digit handover code
                         </span>
                       </div>
 
@@ -429,6 +582,9 @@ export default function PickupsView({
                   <p className="t-body-md text-muted">
                     {item.collectionPoint} → {shelter ? shelter.shelterName : "Assigned shelter"}
                   </p>
+                  {(item.hasProof || item.proofLocationStatus) && (
+                    <ProofViewer bundle={item} buttonLabel="View photo" />
+                  )}
                 </article>
               );
             })}

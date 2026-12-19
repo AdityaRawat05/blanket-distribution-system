@@ -30,6 +30,7 @@ from common import (
     is_conditional_check_failed,
     iso_after_seconds,
     iso_ago_seconds,
+    is_proof_required,
     json_response,
     now_iso,
     now_utc,
@@ -453,8 +454,18 @@ def _classify_deliver_race(bundle: dict | None, identity: dict) -> dict:
             {"attemptsRemaining": 0},
         )
 
+    proof_required = is_proof_required()
+    if proof_required and not bundle.get("proofPhotoKey"):
+        return error_response(
+            409,
+            "Please upload a delivery proof photo before entering the handover code.",
+        )
+
     if bundle["handoverCodeExpiresAt"] <= now_iso():
         return error_response(409, "That code has expired. Ask the shelter for a new one.")
+
+    if is_proof_required() and not bundle.get("proofPhotoKey"):
+        return error_response(409, "Please upload a delivery proof photo before entering the handover code.")
 
     return error_response(409, "Handover state changed while submitting. Please try again.")
 
@@ -554,6 +565,13 @@ def deliver_bundle(event, context):
             {"attemptsRemaining": 0},
         )
 
+    proof_required = is_proof_required()
+    if proof_required and not bundle.get("proofPhotoKey"):
+        return error_response(
+            409,
+            "Please upload a delivery proof photo before entering the handover code.",
+        )
+
     now_ts = now_iso()
     if expires_at <= now_ts:
         # Clean up expired code fields best-effort without overwriting newer codes.
@@ -621,6 +639,14 @@ def deliver_bundle(event, context):
             return error_response(500, "Could not verify code. Please try again.")
 
     # Correct code: atomically complete delivery and receipt confirmation in one write.
+    deliver_condition = (
+        "attribute_exists(id) AND #s = :claimed AND volunteerId = :vid "
+        "AND handoverCodeHash = :expectedHash AND handoverCodeExpiresAt = :expectedExp "
+        "AND handoverCodeExpiresAt > :now AND handoverAttempts < :maxAttempts"
+    )
+    if proof_required:
+        deliver_condition += " AND attribute_exists(proofPhotoKey)"
+
     try:
         res = table.update_item(
             Key={"id": bundle_id},
@@ -628,11 +654,7 @@ def deliver_bundle(event, context):
                 "SET #s = :delivered, deliveredAt = :ts, deliveryConfirmedAt = :ts, lastUpdated = :ts "
                 "REMOVE handoverCodeHash, handoverCodeExpiresAt, handoverAttempts, handoverCodeIssuedAt"
             ),
-            ConditionExpression=(
-                "attribute_exists(id) AND #s = :claimed AND volunteerId = :vid "
-                "AND handoverCodeHash = :expectedHash AND handoverCodeExpiresAt = :expectedExp "
-                "AND handoverCodeExpiresAt > :now AND handoverAttempts < :maxAttempts"
-            ),
+            ConditionExpression=deliver_condition,
             ExpressionAttributeNames={"#s": "status"},
             ExpressionAttributeValues={
                 ":delivered": "delivered",

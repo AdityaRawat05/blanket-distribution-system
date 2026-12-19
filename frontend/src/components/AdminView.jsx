@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { assignBundle, deliverBundle, fetchAdminUsers, updateUserStatus } from "../api";
 import { useAuth } from "../auth/AuthContext";
+import ProofViewer from "./ProofViewer";
 
 function getUserBadge(status) {
   if (status === "approved") return { cls: "badge-approved", text: "Approved" };
@@ -476,6 +477,10 @@ export default function AdminView({ bundles, requests, requestsById, onRefreshBo
                       <p className="t-body-md text-muted">
                         Admin override: <strong>{b.adminOverrideReason}</strong>
                       </p>
+                    )}
+
+                    {(b.status === "delivered" || b.hasProof || b.proofLocationStatus) && (
+                      <ProofViewer bundle={b} buttonLabel="View proof" />
                     )}
 
                     {b.status === "claimed" && (

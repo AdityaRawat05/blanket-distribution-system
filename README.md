@@ -80,6 +80,10 @@ python scripts\test_api.py
 | `backend` (`env.local.json` only) | `LOCAL_JWT_SECRET` | Local HMAC signing secret (absent in `cognito` mode) |
 | `backend` (SAM `HandoverSecret`) | `HANDOVER_SECRET` | Server HMAC key for 6-digit OTP handover codes (`NoEcho`, never commit) |
 | `backend` (SAM) | `DYNAMODB_ENDPOINT` | `http://host.docker.internal:4566` locally; empty on AWS |
+| `backend` (SAM) | `PROOF_BUCKET` | Private S3 bucket for delivery proof photos (`blanket-run-proofs-local` locally; `!Ref ProofBucket` in AWS) |
+| `backend` (SAM `RequireProof`) | `REQUIRE_PROOF` | `"false"` (default, optional proof) or `"true"` (require proof before OTP delivery) |
+| `backend` (SAM `S3Endpoint`) | `S3_ENDPOINT` | `http://host.docker.internal:4566` locally; empty on AWS |
+| `backend` (SAM `S3PublicEndpoint`) | `S3_PUBLIC_ENDPOINT` | `http://localhost:4566` locally for browser presigned URLs; empty on AWS |
 | `frontend/.env.local` | `VITE_API_URL` | Base URL of API Gateway / SAM Local |
 | `frontend/.env.local` | `VITE_AUTH_MODE` | `local` or `cognito` |
 | `frontend` (Amplify build) | `VITE_COGNITO_USER_POOL_ID` | Deployed Cognito User Pool ID (`cognito` mode) |
@@ -93,4 +97,11 @@ python scripts\test_api.py
   - **Source address:** `</^[^.]+$|\.(?!(css|gif|ico|jpg|js|png|txt|svg|woff|woff2|ttf|map|json|webp)$)([^.]+$)/>`
   - **Target address:** `/index.html`
   - **Type:** `200 (Rewrite)`
+
+## Handover Proof & Honest Limits (Phase B)
+
+- **Private S3 Proof Photos:** Volunteers can capture a compressed photo (`<= 1600px`, `< 2 MB`) and browser geolocation at handover. Photos upload to a private S3 bucket via 5-minute presigned POST (`http://localhost:4566` locally), with CORS restricted to the frontend origin and server-set `proofAt` timestamps.
+- **Strict Access Control:** List endpoints strip `proofPhotoKey`, coordinates, and `pending*` keys for everyone (returning only `hasProof` and `proofLocationStatus` to the owning volunteer, owning shelter, and admin). Coordinates and a 5-minute presigned GET URL are served only by `GET /bundles/{id}/proof` after verifying ownership. Never shown on public pages or to donors.
+- **Supporting Evidence Only:** GPS coordinates can be spoofed or denied (`proofLocationStatus: denied | unavailable`, flagged without blocking delivery), and photos can be staged. The shelter's 6-digit one-time handover code remains the primary verification of in-person handover.
+
 

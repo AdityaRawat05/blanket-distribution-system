@@ -7,6 +7,7 @@ import {
   updateRequest,
 } from "../api";
 import { useAuth } from "../auth/AuthContext";
+import ProofViewer from "./ProofViewer";
 
 function getIncomingBadge(item) {
   if (item.deliveryConfirmedAt) return { cls: "badge-received", text: "Received" };
@@ -345,6 +346,10 @@ export default function ShelterView({ requests, requestsById, onRefreshBoard, on
                       </span>
                     </button>
                   </div>
+                )}
+
+                {item.status === "delivered" && (item.hasProof || item.proofLocationStatus) && (
+                  <ProofViewer bundle={item} buttonLabel="View proof photo" />
                 )}
 
                 {canConfirmLegacy && (

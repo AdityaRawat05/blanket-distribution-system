@@ -6,12 +6,21 @@ import json
 import os
 import re
 import boto3
+from botocore.config import Config
 from botocore.exceptions import ClientError
 
 VALID_ITEM_TYPES = ("blanket", "jacket")
 HANDOVER_TTL_SECONDS = 10 * 60
 HANDOVER_COOLDOWN_SECONDS = 30
 MAX_HANDOVER_ATTEMPTS = 5
+PROOF_URL_TTL_SECONDS = 5 * 60
+PROOF_MAX_BYTES = 3 * 1024 * 1024
+PROOF_ALLOWED_CONTENT_TYPES = {
+    "image/jpeg": "jpg",
+    "image/png": "png",
+    "image/webp": "webp",
+}
+PROOF_LOCATION_STATUSES = ("provided", "denied", "unavailable")
 
 PUBLIC_USER_FIELDS = (
     "userId",
@@ -77,6 +86,31 @@ def get_requests_table():
 def get_users_table():
     """Return the DynamoDB Table object for Users."""
     return get_dynamodb_resource().Table(os.environ["USERS_TABLE"])
+
+
+def is_proof_required() -> bool:
+    """Return True only when REQUIRE_PROOF is explicitly enabled."""
+    return os.environ.get("REQUIRE_PROOF", "false").strip().lower() == "true"
+
+
+def get_proof_bucket() -> str:
+    """Return configured S3 bucket name for delivery proofs."""
+    return os.environ.get("PROOF_BUCKET", "").strip()
+
+
+def get_s3_client(public: bool = False):
+    """Return a boto3 S3 client (path-style + local endpoint only when endpoint env is non-empty)."""
+    env_var = "S3_PUBLIC_ENDPOINT" if public else "S3_ENDPOINT"
+    endpoint = os.environ.get(env_var, "").strip()
+    kwargs = {"region_name": get_region()}
+    if endpoint:
+        kwargs["endpoint_url"] = endpoint
+        kwargs["aws_access_key_id"] = os.environ.get("AWS_ACCESS_KEY_ID", "test")
+        kwargs["aws_secret_access_key"] = os.environ.get("AWS_SECRET_ACCESS_KEY", "test")
+        kwargs["config"] = Config(signature_version="s3v4", s3={"addressing_style": "path"})
+    else:
+        kwargs["config"] = Config(signature_version="s3v4")
+    return boto3.client("s3", **kwargs)
 
 
 def now_utc() -> datetime:

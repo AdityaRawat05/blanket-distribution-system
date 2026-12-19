@@ -22,6 +22,21 @@ Parameters:
     Type: String
     NoEcho: true
     Description: Server HMAC secret for one-time handover codes (never commit).
+  RequireProof:
+    Type: String
+    Default: "false"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: Require photo proof before accepting handover code.
+  S3Endpoint:
+    Type: String
+    Default: ""
+    Description: Leave empty in AWS; set to LocalStack internal URL for SAM local dev.
+  S3PublicEndpoint:
+    Type: String
+    Default: ""
+    Description: Leave empty in AWS; set to browser-reachable LocalStack URL (http://localhost:4566) locally.
 
 Conditions:
   IsLocalMode: !Equals [!Ref AuthMode, "local"]
@@ -43,8 +58,44 @@ Globals:
         AUTH_MODE: !Ref AuthMode
         LOCAL_JWT_SECRET: !If [IsLocalMode, "", !Ref "AWS::NoValue"]
         HANDOVER_SECRET: !Ref HandoverSecret
+        PROOF_BUCKET: !Ref ProofBucket
+        REQUIRE_PROOF: !Ref RequireProof
+        S3_ENDPOINT: !Ref S3Endpoint
+        S3_PUBLIC_ENDPOINT: !Ref S3PublicEndpoint
 
 Resources:
+  ProofBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      CorsConfiguration:
+        CorsRules:
+          - AllowedOrigins:
+              - !Ref CorsAllowOrigin
+            AllowedMethods:
+              - GET
+              - POST
+              - HEAD
+            AllowedHeaders:
+              - "*"
+            ExposedHeaders:
+              - ETag
+            MaxAge: 300
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireProofPhotos
+            Status: Enabled
+            Filter:
+              Prefix: proofs/
+            ExpirationInDays: 60
   BundlesTable:
     Type: AWS::DynamoDB::Table
     Properties:
@@ -460,6 +511,82 @@ Resources:
             Path: /bundles/{id}/deliver
             Method: POST
 
+  ProofUploadUrlFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: proofs.create_proof_upload_url
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref UsersTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref BundlesTable
+        - Statement:
+            - Effect: Allow
+              Action:
+                - s3:PutObject
+              Resource: !Sub "${ProofBucket.Arn}/proofs/*"
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunApi
+            Path: /bundles/{id}/proof-upload-url
+            Method: POST
+
+  RecordProofFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: proofs.record_proof
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref UsersTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref BundlesTable
+        - Statement:
+            - Effect: Allow
+              Action:
+                - s3:ListBucket
+              Resource: !GetAtt ProofBucket.Arn
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub "${ProofBucket.Arn}/proofs/*"
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunApi
+            Path: /bundles/{id}/proof
+            Method: POST
+
+  GetProofFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: proofs.get_proof
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref UsersTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref BundlesTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref RequestsTable
+        - Statement:
+            - Effect: Allow
+              Action:
+                - s3:ListBucket
+              Resource: !GetAtt ProofBucket.Arn
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub "${ProofBucket.Arn}/proofs/*"
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunApi
+            Path: /bundles/{id}/proof
+            Method: GET
+
   GenerateHandoverCodeFunction:
     Type: AWS::Serverless::Function
     Properties:
@@ -561,6 +688,9 @@ Outputs:
   UsersTableName:
     Description: DynamoDB table name for user profiles
     Value: !Ref UsersTable
+  ProofBucketName:
+    Description: Private S3 bucket name for delivery proof photos
+    Value: !Ref ProofBucket
   CognitoUserPoolId:
     Condition: IsCognitoMode
     Description: Cognito User Pool ID (cognito mode only)

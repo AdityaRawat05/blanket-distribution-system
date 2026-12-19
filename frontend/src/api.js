@@ -143,3 +143,38 @@ export function assignBundle(bundleId, payload) {
     body: JSON.stringify(payload),
   });
 }
+
+export function requestProofUploadUrl(bundleId, contentType = "image/jpeg") {
+  return request(`/bundles/${encodeURIComponent(bundleId)}/proof-upload-url`, {
+    method: "POST",
+    body: JSON.stringify({ contentType }),
+  });
+}
+
+export async function uploadProofToS3(uploadData, blob) {
+  const formData = new FormData();
+  const fields = uploadData?.fields || {};
+  for (const [key, value] of Object.entries(fields)) {
+    formData.append(key, value);
+  }
+  formData.append("file", blob, "proof.jpg");
+
+  const response = await fetch(uploadData.url, {
+    method: "POST",
+    body: formData,
+  });
+  if (!response.ok) {
+    throw new Error(`Photo storage rejected upload (${response.status}).`);
+  }
+}
+
+export function recordBundleProof(bundleId, payload) {
+  return request(`/bundles/${encodeURIComponent(bundleId)}/proof`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchProofViewUrl(bundleId) {
+  return request(`/bundles/${encodeURIComponent(bundleId)}/proof`);
+}

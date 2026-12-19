@@ -24,6 +24,17 @@ INTERNAL_HANDOVER_FIELDS = (
     "adminOverrideBy",
 )
 
+INTERNAL_PROOF_FIELDS = (
+    "pendingProofKey",
+    "pendingProofContentType",
+    "pendingProofIssuedAt",
+    "pendingProofExpiresAt",
+    "proofPhotoKey",
+    "proofLat",
+    "proofLng",
+    "proofAccuracyM",
+)
+
 
 def is_admin(identity: dict) -> bool:
     """Return True if the verified identity is an admin."""
@@ -35,18 +46,22 @@ def trim_bundle_for_viewer(
     identity: dict,
     owned_request_ids: set[str] | None = None,
 ) -> dict:
-    """Sanitize internal handover fields and trim IDs/override metadata by caller role.
+    """Sanitize internal handover/proof fields and trim IDs/metadata by caller role.
 
-    - Never expose raw handoverCodeHash, expiry, attempts, or issuedAt.
-    - Owning volunteer, owning shelter, and admin receive only `hasActiveCode` and `attemptsRemaining`.
+    - Never expose raw handover secrets, S3 proofPhotoKey, coordinates, or pending* keys.
+    - Owning volunteer, owning shelter, and admin receive handover flags plus `hasProof`,
+      `proofLocationStatus`, and `proofAt`. Coordinates and photo URL come only from GET /proof.
     - Only admin sees `adminOverrideReason`.
     """
     sanitized = dict(bundle)
     raw_hash = sanitized.get("handoverCodeHash")
     raw_exp = sanitized.get("handoverCodeExpiresAt")
     raw_attempts = int(sanitized.get("handoverAttempts", 0) or 0)
+    has_proof = bool(sanitized.get("proofPhotoKey"))
 
     for field in INTERNAL_HANDOVER_FIELDS:
+        sanitized.pop(field, None)
+    for field in INTERNAL_PROOF_FIELDS:
         sanitized.pop(field, None)
 
     uid = identity.get("userId")
@@ -65,6 +80,13 @@ def trim_bundle_for_viewer(
             sanitized.pop("donorId", None)
         if sanitized.get("volunteerId") and sanitized.get("volunteerId") != uid:
             sanitized.pop("volunteerId", None)
+
+    if can_see_handover_meta:
+        sanitized["hasProof"] = has_proof
+    else:
+        sanitized.pop("hasProof", None)
+        sanitized.pop("proofLocationStatus", None)
+        sanitized.pop("proofAt", None)
 
     if can_see_handover_meta and sanitized.get("status") == "claimed":
         now_ts = now_iso()
