@@ -93,8 +93,7 @@ Resources:
         Rules:
           - Id: ExpireProofPhotos
             Status: Enabled
-            Filter:
-              Prefix: proofs/
+            Prefix: proofs/
             ExpirationInDays: 60
   BundlesTable:
     Type: AWS::DynamoDB::Table
